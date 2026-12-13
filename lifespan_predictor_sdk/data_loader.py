@@ -1,4 +1,5 @@
 import gc
+import hashlib
 import os
 import zipfile
 
@@ -307,6 +308,15 @@ def get_nasa_test_dataframe(path, datasets=[1, 2, 3, 4], version="cmapss"):
 
 _NCMAPSS_ZIP_URL = "https://phm-datasets.s3.amazonaws.com/NASA/17.+Turbofan+Engine+Degradation+Simulation+Data+Set+2.zip"
 
+# Where NASA lists its prognostics data sets, for when an archive is unavailable.
+_NASA_DATA_REPOSITORY = (
+    "https://www.nasa.gov/intelligent-systems-division/discovery-and-systems-health/"
+    "pcoe/pcoe-data-set-repository/"
+)
+
+# curl's exit code when --fail meets an HTTP error such as 403 or 404.
+_CURL_HTTP_ERROR = 22
+
 
 def download_ncmapss_dataset(save_dir, datasets=[1]):
     """Download N-CMAPSS HDF5 files from the NASA PHM S3 bucket.
@@ -346,6 +356,8 @@ def download_ncmapss_dataset(save_dir, datasets=[1]):
             [
                 "curl",
                 "-L",
+                # Without it, an HTTP error page is saved as the zip and exit is 0.
+                "--fail",
                 "--progress-bar",
                 "--retry",
                 "5",
@@ -359,6 +371,14 @@ def download_ncmapss_dataset(save_dir, datasets=[1]):
             ],
             check=False,
         )
+        if result.returncode == _CURL_HTTP_ERROR:
+            if os.path.exists(zip_path) and not zipfile.is_zipfile(zip_path):
+                os.remove(zip_path)
+            raise Exception(
+                f"N-CMAPSS is currently unavailable from NASA: {_NCMAPSS_ZIP_URL} "
+                "refused the download. NASA lists its data sets at "
+                f"{_NASA_DATA_REPOSITORY}"
+            )
         if result.returncode != 0:
             raise Exception(f"curl failed with exit code {result.returncode}")
     else:
@@ -432,8 +452,8 @@ _NCMAPSS_MIN_BYTES = {
 }
 
 # Published by scripts/build_ncmapss_mini.py. Private -- read requires
-# credentials for the project account, unlike NASA's own bucket which is
-# anonymously readable and is what version="ncmapss" still uses.
+# credentials for the project account, unlike NASA's own archive, which
+# version="ncmapss" uses and which needs none while NASA serves it.
 #
 # A dedicated bucket, not the CI one: the CI bucket expires every object after
 # seven days (infra/github-oidc/main.tf), which is right for scratch and would
@@ -518,7 +538,17 @@ def _fetch_ncmapss_hosted_object(save_dir, dataset, version):
     boto3.client("s3").download_file(bucket, key, os.path.join(save_dir, filename))
 
 
-_CMAPSS_ZIP_URL = "https://phm-datasets.s3.amazonaws.com/NASA/6.+Turbofan+Engine+Degradation+Simulation+Data+Set.zip"
+# NASA's open data portal ("CMAPSS Jet Engine Simulated Data"). It redirects to a
+# signed link, and the archive is one zip holding the four sub-datasets.
+_CMAPSS_ZIP_URL = "https://data.nasa.gov/docs/legacy/CMAPSSData.zip"
+# That archive's SHA-256 as NASA served it on 2026-12-13: a different file is not
+# the published benchmark, so it is not extracted.
+_CMAPSS_SHA256 = "74bef434a34db25c7bf72e668ea4cd52afe5f2cf8e44367c55a82bfd91a5a34f"
+
+# The portal sometimes stalls a connection for minutes: give up on an attempt
+# after 30 s connecting or 120 s without data, and try again.
+_DOWNLOAD_TIMEOUT = (30, 120)
+_DOWNLOAD_ATTEMPTS = 3
 
 # C-MAPSS ships four sub-datasets, each as a train/test/RUL trio.
 CMAPSS_SUBSETS = [1, 2, 3, 4]
@@ -571,26 +601,44 @@ def _download_cmapss(save_dir, datasets):
 
 
 def _fetch_cmapss_archive(save_dir):
-    """Download and extract the C-MAPSS archive, which holds all four subsets."""
+    """Download the C-MAPSS archive, which holds all four subsets, check that it
+    is NASA's, and extract it."""
     zip_path = os.path.join(save_dir, "_cmapss.zip")
     print("Downloading C-MAPSS zip...")
-    with requests.get(_CMAPSS_ZIP_URL, stream=True) as r:
-        if r.status_code != 200:
-            raise Exception(f"Failed to download C-MAPSS zip: HTTP {r.status_code}")
-        with open(zip_path, "wb") as f:
-            for chunk in r.iter_content(chunk_size=4 * 1024 * 1024):
-                f.write(chunk)
+    for attempt in range(1, _DOWNLOAD_ATTEMPTS + 1):
+        try:
+            digest = _download_to(_CMAPSS_ZIP_URL, zip_path)
+            break
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+            if attempt == _DOWNLOAD_ATTEMPTS:
+                raise Exception(
+                    f"Failed to download C-MAPSS from {_CMAPSS_ZIP_URL}: no "
+                    f"response after {_DOWNLOAD_ATTEMPTS} attempts"
+                )
+            print(f"No response from {_CMAPSS_ZIP_URL}; trying again...")
 
-    # The zip contains a folder with a nested CMAPSSData.zip
-    inner_zip = os.path.join(save_dir, "_cmapss_inner.zip")
+    if digest.hexdigest() != _CMAPSS_SHA256:
+        raise Exception(
+            f"The C-MAPSS archive from {_CMAPSS_ZIP_URL} has SHA-256 "
+            f"{digest.hexdigest()}, not NASA's {_CMAPSS_SHA256}; it was not extracted."
+        )
     with zipfile.ZipFile(zip_path, "r") as zf:
-        for member in zf.namelist():
-            if member.endswith("CMAPSSData.zip"):
-                with zf.open(member) as src, open(inner_zip, "wb") as dst:
-                    dst.write(src.read())
-                break
-    with zipfile.ZipFile(inner_zip, "r") as zf:
         zf.extractall(save_dir)
+
+
+def _download_to(url, path):
+    """Stream `url` into `path`; return the SHA-256 of what was written."""
+    digest = hashlib.sha256()
+    with requests.get(url, stream=True, timeout=_DOWNLOAD_TIMEOUT) as r:
+        if r.status_code != 200:
+            raise Exception(
+                f"Failed to download C-MAPSS from {url}: HTTP {r.status_code}"
+            )
+        with open(path, "wb") as f:
+            for chunk in r.iter_content(chunk_size=4 * 1024 * 1024):
+                digest.update(chunk)
+                f.write(chunk)
+    return digest
 
 
 def load_nasa_data(data_dir):
