@@ -1337,18 +1337,107 @@ def test_rmse_uncapped_scores_the_true_remaining_life():
 
 
 @pytest.mark.local
+def test_rmse_within_horizon_scores_the_units_that_failed_within_it():
+    """With a decision horizon, RMSE against the true remaining life of the units that
+    failed with at most that much life left; every other figure is unchanged."""
+    predictions, curves = scored_inputs()
+    events = EVENTS.copy()
+    events[2] = 0  # censored within the horizon: no true time, so not scored
+    horizon = 120.0
+    result = metrics.score(
+        DURATIONS, events, predictions, curves, GRID, MAX_RUL, decision_horizon=horizon
+    )
+
+    within = (events > 0) & (DURATIONS <= horizon)
+    assert result["rmse_within_horizon"] == pytest.approx(
+        np.sqrt(np.mean((DURATIONS[within] - predictions[within]) ** 2))
+    )
+    assert result["n_rmse_within_horizon"] == int(within.sum())
+
+    plain = metrics.score(DURATIONS, events, predictions, curves, GRID, MAX_RUL)
+    for name, value in plain.items():
+        if name in ("rmse_within_horizon", "n_rmse_within_horizon", "decision_horizon"):
+            continue
+        if value is None or isinstance(value, (int, float, np.floating)):
+            assert result[name] == value, name
+        else:
+            np.testing.assert_array_equal(result[name], value)
+
+
+@pytest.mark.local
+def test_rmse_within_horizon_without_a_horizon_or_a_unit_within_it():
+    """Without a horizon there is no figure; with one but no failed unit within it,
+    no RMSE and a count of 0."""
+    predictions, curves = scored_inputs()
+    plain = metrics.score(DURATIONS, EVENTS, predictions, curves, GRID, MAX_RUL)
+    assert plain["rmse_within_horizon"] is None
+    assert plain["n_rmse_within_horizon"] is None
+
+    empty = metrics.score(
+        DURATIONS, EVENTS, predictions, curves, GRID, MAX_RUL, decision_horizon=5.0
+    )
+    assert empty["rmse_within_horizon"] is None
+    assert empty["n_rmse_within_horizon"] == 0
+
+
+@pytest.mark.local
 def test_calibration_scores_the_units_that_failed_within_max_rul():
-    """Calibration bias uses the units uncensored after capping."""
+    """Calibration bias uses the units uncensored after capping, each scored at
+    F(T) / F(max_rul)."""
     predictions, curves = scored_inputs()
     result = metrics.score(DURATIONS, EVENTS, predictions, curves, GRID, MAX_RUL)
-    keep = ~CAPPED
+    keep = (~CAPPED) & (EVENTS > 0)
+
+    def cdf_at(times):
+        return 1.0 - np.array(
+            [np.interp(t, GRID, curve) for t, curve in zip(times, curves[keep])]
+        )
+
+    relative = np.sort(cdf_at(DURATIONS[keep]) / cdf_at(np.full(keep.sum(), MAX_RUL)))
+    empirical = np.arange(1, len(relative) + 1) / len(relative)
+    assert result["calibration_bias"] == pytest.approx(
+        metrics.calibration_bias(relative, empirical)
+    )
+    assert result["n_calibration"] == int(keep.sum())
+
+
+def _calibrated_units(n=400, seed=0):
+    """Units of a model calibrated by construction: each curve its unit's true
+    survival, Weibull lifetimes, shape 3, scales uniform on 40 to 260."""
+    rng = np.random.default_rng(seed)
+    scale = rng.uniform(40, 260, n)
+    lifetimes = scale * rng.weibull(3.0, n)
+    grid = np.arange(0.0, 126.0)
+    curves = np.exp(-((grid[None, :] / scale[:, None]) ** 3.0))
+    return lifetimes, curves, grid
+
+
+@pytest.mark.local
+def test_211_a_a_calibrated_model_scores_no_bias_with_a_cap():
+    """With the cap at 125, a calibrated model's bias is about 0."""
+    lifetimes, curves, grid = _calibrated_units()
+    events = np.ones(len(lifetimes), dtype=int)
+    result = metrics.score(lifetimes, events, curves.sum(axis=1), curves, grid, 125)
+
+    assert abs(result["calibration_bias"]) < 0.05, result["calibration_bias"]
+    sorted_cdf = np.asarray(result["calibration_sorted_cdf_events"])
+    empirical = np.asarray(result["calibration_empirical_cdf_events"])
+    assert np.max(np.abs(sorted_cdf - empirical)) < 0.1
+
+
+@pytest.mark.local
+def test_211_b_without_a_cap_nothing_changes():
+    """Without a cap the bias is that of F(T) itself."""
+    lifetimes, curves, grid = _calibrated_units()
+    events = np.ones(len(lifetimes), dtype=int)
+    result = metrics.score(lifetimes, events, curves.sum(axis=1), curves, grid, None)
+
     sorted_cdf, empirical = metrics.calibration_curve_data_from_survival(
-        DURATIONS[keep], curves[keep], GRID
+        lifetimes, curves, grid
     )
     assert result["calibration_bias"] == pytest.approx(
         metrics.calibration_bias(sorted_cdf, empirical)
     )
-    assert result["n_calibration"] == int(keep.sum())
 
 
 @pytest.mark.local

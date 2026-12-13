@@ -25,6 +25,9 @@ INTERNAL_CONFIG_KEYS = frozenset(
         "algorithm_arn",
         "instance_type",
         "in_features",
+        # Plumbing of a Cox fleet's per-mode models.
+        "_failure_mode",
+        "_fold_units",
     }
 )
 
@@ -138,6 +141,33 @@ class TrialResult:
         )
 
 
+class ModeTuningTrials(dict):
+    """
+    The tuning results of a model trained on several failure modes, one per mode.
+
+    `get_tuning_trials()` returns this for such a model: each mode's model is tuned
+    on its own, so indexing by mode, `trials[1]`, gives that mode's `TuningTrials`.
+
+    Attributes:
+        cap_sweep: When `max_rul` was a `CategoricalRange`, every mode's cap sweep,
+            keyed by mode: each mode's model chooses its own cap. None otherwise.
+        best_config: Every mode's best config, keyed by mode: `{1: {...}, 2:
+            {...}}`. Each is whole, as a single-risk `best_config` is, so settings
+            the modes share appear in each. It reports what each mode's model was
+            trained with; it is not a config `SurvivalModel` accepts.
+    """
+
+    @property
+    def best_config(self) -> dict:
+        return {mode: trials.best_config for mode, trials in self.items()}
+
+    @property
+    def cap_sweep(self):
+        """Every mode's cap sweep, `{mode: cap_sweep}`; None when no mode swept."""
+        sweeps = {mode: trials.cap_sweep for mode, trials in self.items()}
+        return sweeps if any(s is not None for s in sweeps.values()) else None
+
+
 class TuningTrials:
     """
     The trials of a tuning run, returned by `SurvivalModel.get_tuning_trials()`.
@@ -146,25 +176,42 @@ class TuningTrials:
     Each trial has:
 
     - `number`: its position in the run, from 0.
-    - `params`: the values drawn from the config's ranges.
+    - `params`: the values drawn from the config's ranges, and with a
+      `CategoricalRange` on `max_rul`, the cap it trained at.
     - `config`: the whole config it trained with.
-    - `value`: its mean score over the folds. Higher is better: for
-      `hpo_metric="ibs"` it is the integrated Brier score negated.
+    - `value`: its mean score over the folds. Higher is better, except for
+      `hpo_metric="rmse"`, where it is the RMSE in the unit of `duration` and
+      lower is better. For `hpo_metric="ibs"` it is the integrated Brier score
+      negated.
     - `fold_scores()`: its score on each fold.
     - `metric`: the `hpo_metric` it was scored by.
     - `state`: `"COMPLETE"`, or `"FAIL"` if it could not be scored.
 
+    With a `CategoricalRange` on `max_rul` and other ranges, each candidate cap has
+    its own `n_trials` trials, listed cap by cap in the order given (with `max_rul`
+    the only range there are no trials). Values compare only
+    between trials at the same cap: each is scored against remaining life capped at
+    its own cap.
+
     Attributes:
         best_config: The config of the best trial, with every range replaced by
             its best value and without `n_trials`. This is the config `fit()`
-            retrained with.
+            retrained with. With a `CategoricalRange` on `max_rul`, it is the best
+            trial's config at the chosen cap. For a model trained in epochs, its
+            `epochs` is the epoch count the final training used: without
+            validation data, the tuned epoch count (see `SurvivalModel.fit`);
+            with validation data, the configured `epochs`, the most it trained,
+            since early stopping may end training sooner. A refit from it with
+            validation data stops early within that count, so a tuned count also
+            limits how long such a refit can train.
         cap_sweep: When `max_rul` was a `CategoricalRange`, one entry per candidate
-            cap in the order given: `{"max_rul": cap, "rmse": ..., "fold_rmse": [...]}`.
-            Each cap is trained with the best settings and scored by its RMSE, in
-            cycles, against the true remaining life of held-out training units; the
-            lowest wins. This RMSE is not capped, unlike the model's evaluation, which
-            compares with remaining life capped at the chosen `max_rul`. None when
-            `max_rul` was not a range.
+            cap in the order given: `{"max_rul": cap, "rmse": ..., "fold_rmse": [...],
+            "best_config": {...}}`. Each cap is judged with the best settings found at
+            that cap, `best_config` (its `epochs` as above, from that cap's own
+            trials), by its RMSE, in cycles, against the true remaining
+            life of held-out training units; the lowest wins. This RMSE is not capped,
+            unlike the model's evaluation, which compares with remaining life capped
+            at the chosen `max_rul`. None when `max_rul` was not a range.
     """
 
     def __init__(self, trials: list):
@@ -183,18 +230,23 @@ class TuningTrials:
 
     def get_best_trial(self):
         """
-        The completed trial with the highest mean score.
+        The completed trial with the best mean score: the highest, or for
+        `hpo_metric="rmse"` the lowest. With a `CategoricalRange` on `max_rul`,
+        the best of the trials at the chosen cap.
 
         Returns:
             That trial, or None if no trial completed.
         """
         completed = [
-            t
-            for t in self._trials
-            if t.state == "COMPLETE" and t.value != float("-inf")
+            t for t in self._trials if t.state == "COMPLETE" and np.isfinite(t.value)
         ]
+        if self.cap_sweep is not None and self.best_config is not None:
+            cap = self.best_config.get("max_rul")
+            completed = [t for t in completed if t.config.get("max_rul") == cap]
         if not completed:
             return None
+        if completed[0].metric == "rmse":
+            return min(completed, key=lambda t: t.value)
         return max(completed, key=lambda t: t.value)
 
 

@@ -3,12 +3,14 @@ Survival analysis model facade.
 Routes to the configured backend via the Strategy pattern.
 """
 
+import copy
 import os
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
 
-from lifespan_predictor_sdk.metrics import capped_labels, score
+from lifespan_predictor_sdk.metrics import capped_labels, score, score_by_mode
 from lifespan_predictor_sdk.training_log import EvaluationResult, TrainingLog
 
 # The name every survival-curve frame carries on its time index. One value in
@@ -19,6 +21,42 @@ SURVIVAL_TIME_INDEX_NAME = "duration"
 # The model types with a global and a per-unit analysis: those whose log-hazard is
 # linear in their features. Asking another for one is an error.
 ANALYSED_MODEL_TYPES = ("coxph",)
+
+# A config naming no model type is a Cox model, the one model the free tier trains
+#.
+DEFAULT_MODEL_TYPE = "coxph"
+
+# The keys only one offered model type reads. A model refuses another type's keys when
+# it is built; training repeats the check with every model type's.
+OFFERED_MODEL_KEYS = {
+    "coxph": frozenset({"coxph_penalizer", "coxph_l1_ratio"}),
+    "deepsurv": frozenset(
+        {"epochs", "num_nodes", "dropout", "learning_rate", "batch_size"}
+    ),
+}
+
+
+def _refuse_other_model_keys(config: dict, keys_by_model_type: dict) -> None:
+    """Refuse keys that only another model type reads.
+
+    `keys_by_model_type` maps each model type to the keys it reads. A key that some
+    other type reads and this one does not would be ignored, so it is refused, whatever
+    its value. A model type the mapping lacks is not checked.
+    """
+    model_type = config.get("model_type")
+    own = keys_by_model_type.get(model_type)
+    if own is None:
+        return
+    others = set().union(
+        *(keys for name, keys in keys_by_model_type.items() if name != model_type)
+    )
+    unused = sorted((others - set(own)) & set(config))
+    if unused:
+        listed = ", ".join(f"`{key}`" for key in unused)
+        raise ValueError(
+            f"Config keys not used by model_type {model_type!r}: {listed}. "
+            "Remove them from the config."
+        )
 
 
 # Auto-detect available backends
@@ -59,21 +97,20 @@ class CategoricalRange:
 
 
 def _check_cap_sweep_keys(config: dict):
-    """Reject a `decision_horizon` or `cap_metric` that would have no effect or no meaning.
+    """Reject a `decision_horizon` or `cap_metric` that would have no meaning.
 
-    Both act only through the choice among candidate caps, so they need a
-    `CategoricalRange` on `max_rul`. Checked in `fit()` before any training, so a
-    SageMaker job is never started for a config it would reject.
+    `cap_metric` acts only through the choice among candidate caps, so it needs a
+    `CategoricalRange` on `max_rul`. `decision_horizon` also shapes the
+    evaluation, so it is allowed with any `max_rul`. Checked in `fit()`
+    before any training, so a SageMaker job is never started for a config it
+    would reject.
     """
     horizon = config.get("decision_horizon")
     metric = config.get("cap_metric")
-    if horizon is None and metric is None:
-        return
-    if not isinstance(config.get("max_rul"), CategoricalRange):
+    if metric is not None and not isinstance(config.get("max_rul"), CategoricalRange):
         raise ValueError(
-            "decision_horizon and cap_metric choose max_rul among candidate caps, so "
-            "max_rul must be a CategoricalRange of them, e.g. "
-            "CategoricalRange([100, 125, 150, None])."
+            "cap_metric chooses max_rul among candidate caps, so max_rul must be a "
+            "CategoricalRange of them, e.g. CategoricalRange([100, 125, 150, None])."
         )
     if horizon is not None:
         is_number = isinstance(horizon, (int, float, np.integer, np.floating))
@@ -88,6 +125,92 @@ def _check_cap_sweep_keys(config: dict):
         )
 
 
+def _tunes(config: dict) -> bool:
+    """Whether a config holds ranges, so `fit()` tunes it."""
+    return any(
+        isinstance(value, (ContinuousRange, IntegerRange, CategoricalRange))
+        for value in config.values()
+    )
+
+
+CROSS_FITTED_MODEL_TYPES = ("coxph", "deepsurv")
+
+
+def _cross_fits(config: dict) -> bool:
+    """Whether a tuned fit of this model calibrates on its tuning folds."""
+    return config.get("model_type") in CROSS_FITTED_MODEL_TYPES and _tunes(config)
+
+
+def _check_validation_data_is_used(config: dict, val_df, val_split):
+    """Refuse validation data a fit has no use for.
+
+    A tuned Cox or DeepSurv fit replaces it: the tuned epoch count replaces early
+    stopping, and the tuning folds replace it for calibration. A Cox model has no epochs
+    to stop early, so without tuning its validation units serve calibration and nothing
+    else. Checked in `fit()` before any training, so a SageMaker job is never started.
+    """
+    if val_df is None and val_split is None:
+        return
+    if _cross_fits(config):
+        raise ValueError(
+            "Tuning replaces validation data: the final model trains on every unit, "
+            "and calibration uses the tuning folds' held-out units. Drop val_split "
+            "and val_df."
+        )
+    if config.get("model_type") != "coxph" or config.get("calibration"):
+        return
+    raise ValueError(
+        "This model uses validation data (val_split or val_df) only for calibration. "
+        "Without calibration, those units would just be left out of training. Drop "
+        "val_split and val_df so every unit trains the model, or set "
+        "calibration='isotonic'."
+    )
+
+
+def _failure_modes(df):
+    """The failure modes a frame's `event` column names, or None for one event type.
+
+    `event` values 1..N name the mode a unit failed from, 0 a censored unit. Shared
+    by the facade's checks and the backends, so both read labels the same way.
+    """
+    if df is None or "event" not in df:
+        return None
+    modes = sorted(int(e) for e in np.unique(np.asarray(df["event"])) if e != 0)
+    return modes if len(modes) > 1 else None
+
+
+def _test_labels_carry_modes(test_labels_df) -> bool:
+    """Whether test labels name failure modes: a nonzero `event` other than 1."""
+    if test_labels_df is None or "event" not in test_labels_df:
+        return False
+    return bool(((test_labels_df["event"] != 0) & (test_labels_df["event"] != 1)).any())
+
+
+def _check_failure_mode_options(config: dict, modes, test_labels_df):
+    """Refuse what a model on several failure modes does not support.
+
+    Checked in `fit()` before any training, so a SageMaker job never starts for it.
+    Only a Cox model has anything to refuse: a DeepSurv model on several modes
+    calibrates as a Cox model does.
+    """
+    if modes is None or config.get("model_type") != "coxph":
+        return
+    if modes != list(range(1, len(modes) + 1)):
+        raise ValueError(
+            f"Failure modes in `event` must be numbered 1, 2, ... without gaps (0 for "
+            f"a censored unit); got {modes}."
+        )
+    if _test_labels_carry_modes(test_labels_df):
+        unknown = sorted(
+            set(int(e) for e in test_labels_df["event"] if e != 0) - set(modes)
+        )
+        if unknown:
+            raise ValueError(
+                f"test_labels_df names failure mode(s) {unknown}, which the training "
+                f"data does not have (it has {modes})."
+            )
+
+
 # ---------------------------------------------------------------------------
 # SurvivalModel facade
 # ---------------------------------------------------------------------------
@@ -95,7 +218,8 @@ def _check_cap_sweep_keys(config: dict):
 
 class SurvivalModel:
     """
-    A DeepSurv survival model: train it, then predict time to failure.
+    A survival model, the Cox model unless the config names another: train it, then
+    predict time to failure.
 
     A model is built from a config dict and trained with `fit()`. Preprocessing
     (scaling and the optional engineered features below) is part of the model, so
@@ -104,41 +228,40 @@ class SurvivalModel:
 
     ```python
     model = SurvivalModel({
-        "model_type": "deepsurv",
+        "model_type": "coxph",
         "algorithm_arn": os.environ["SAGEMAKER_ALGORITHM_ARN"],
-        "epochs": 30,
-        "num_nodes": [24],
         "max_rul": 125,
     })
-    model.fit(train_df, val_split=0.2)
+    model.fit(train_df)
     model.deploy()
     mean_times = model.predict_mean(test_df)
     ```
 
     ### Hyperparameters
 
-    Every key is optional. A key marked *Range* may also be given as a
-    `ContinuousRange`, `IntegerRange` or `CategoricalRange`, which makes `fit()`
-    tune it (see `fit()`).
+    Every key is optional. A key marked as one model's only, given to the other,
+    raises `ValueError`: that model would ignore it. A key marked *Range* may also
+    be given as a `ContinuousRange`, `IntegerRange` or `CategoricalRange`, which
+    makes `fit()` tune it (see `fit()`).
 
     | Key | Type | Default | Range | Meaning |
     |-----|------|---------|-------|---------|
-    | `model_type` | str | `"deepsurv"` | no | The model: `"deepsurv"`, a neural network, or `"coxph"`, a penalised linear Cox model whose effects can be read directly, for when failures are few. A `"coxph"` model's `get_global_analysis()` and `get_local_analysis()` explain it. |
+    | `model_type` | str | `"coxph"` | no | The model: `"coxph"`, a penalised linear Cox model whose effects can be read directly, for when failures are few, or `"deepsurv"`, a neural network. A `"coxph"` model's `get_global_analysis()` and `get_local_analysis()` explain it. |
     | `coxph_penalizer` | float | `0.1` | yes | `"coxph"` only: the strength of the penalty on the coefficients. Larger values give smaller, more stable effects. |
     | `coxph_l1_ratio` | float | `0.0` | yes | `"coxph"` only: the share of the penalty that is lasso (L1), from `0` (ridge) to `1` (lasso). Lasso sets weak features' effects to exactly zero. |
-    | `epochs` | int | `100` | yes | Maximum training epochs. With validation data, training stops early when the validation loss stops improving. |
-    | `num_nodes` | list of int | `[32, 32]` | yes | Hidden layer sizes, one entry per layer. |
-    | `dropout` | float | `0.1` | yes | Dropout rate after each hidden layer. |
-    | `learning_rate` | float | `0.01` | yes | Initial learning rate. It is reduced when the validation loss plateaus. |
-    | `batch_size` | int | `256` | yes | Rows per training batch. |
-    | `max_rul` | float or None | `None` | `CategoricalRange` only | Caps the training durations at this value, so the model never predicts beyond it; in evaluation, a unit whose duration is beyond it counts as censored at it. Common for turbofan data, where early life carries no wear signal. A `CategoricalRange` of candidate caps is not tuned like other settings: see **Choosing `max_rul`** under `fit()`. |
+    | `epochs` | int | `100` | yes | `"deepsurv"` only: maximum training epochs. With validation data, training stops early when the validation loss stops improving. A tuned fit without validation data trains its final model for the tuned epoch count instead (see `fit()`). |
+    | `num_nodes` | list of int | `[32, 32]` | yes | `"deepsurv"` only: hidden layer sizes, one entry per layer. |
+    | `dropout` | float | `0.1` | yes | `"deepsurv"` only: dropout rate after each hidden layer. |
+    | `learning_rate` | float | `0.01` | yes | `"deepsurv"` only: initial learning rate. It is reduced when the validation loss plateaus. |
+    | `batch_size` | int | `256` | yes | `"deepsurv"` only: rows per training batch. |
+    | `max_rul` | float or None | `None` | `CategoricalRange` only | Caps the training durations at this value, so the model never predicts beyond it; in training, tuning and evaluation alike, a unit whose duration is beyond it counts as censored at it: still running at the cap. Common for turbofan data, where early life carries no wear signal. A `CategoricalRange` of candidate caps is not tuned like other settings: each candidate gets its own `n_trials` trials over the other ranges, so tuning takes `n_trials` times the number of candidates; see **Choosing `max_rul`** under `fit()`. |
     | `use_delta` | bool | `False` | yes | Adds, for each feature, its change from the unit's previous row. |
     | `use_per_unit_normalisation` | bool | `False` | yes | Adds, for each feature, its offset from the unit's first row. |
     | `rolling_means` | list of int or None | `None` | yes | Window sizes; adds, for each feature and window, the unit's rolling mean. |
-    | `calibration` | str or None | `None` | yes | `"isotonic"` calibrates the predicted survival curves on the validation data, so `fit()` then needs `val_df` or `val_split`. |
+    | `calibration` | str or None | `None` | yes | `"isotonic"` calibrates the predicted survival curves on the validation data, so `fit()` then needs `val_df` or `val_split`. A tuned `"coxph"` or `"deepsurv"` model is calibrated on its tuning folds instead (see `fit()`). |
     | `n_trials` | int | `2` | no | Tuning only: how many configurations to try. |
-    | `hpo_metric` | str | `"c-index"` | no | Tuning only: the score trials are compared by: `"c-index"`, `"ibs"` (integrated Brier score) or `"antolini"` (time-dependent C-index). |
-    | `decision_horizon` | float or None | `None` | no | Choosing `max_rul` only: the remaining life within which you act on a forecast, roughly your lead time plus the interval between inspections, in the same unit as `duration`. The candidate caps are then compared only on forecasts made with at most this much life left. Needs a `CategoricalRange` on `max_rul`. |
+    | `hpo_metric` | str | `"c-index"` | no | Tuning only: the score trials are compared by: `"c-index"`, `"ibs"` (integrated Brier score), `"antolini"` (time-dependent C-index) or `"rmse"` (error in predicted remaining life, capped at `max_rul`, of failed units only; lower is better). |
+    | `decision_horizon` | float or None | `None` | no | The remaining life within which you act on a forecast, roughly your lead time plus the interval between inspections, in the same unit as `duration`. The evaluation then also reports `rmse_within_horizon`, over the units that failed with at most this much life left. With a `CategoricalRange` on `max_rul`, the candidate caps are compared only on such forecasts. |
     | `cap_metric` | str | `"rmse"` | no | Choosing `max_rul` only: what the candidate caps are compared by. `"rmse"`, against the true remaining life, is the only value in this version. Needs a `CategoricalRange` on `max_rul`. |
 
     ### SageMaker settings
@@ -167,11 +290,12 @@ class SurvivalModel:
         # Minimal shared defaults. The rest depend on the model type, so the
         # backend fills them in.
         defaults = {
-            "model_type": "deepsurv",
+            "model_type": DEFAULT_MODEL_TYPE,
             "max_rul": None,
         }
 
         self.config = {**defaults, **config}
+        _refuse_other_model_keys(self.config, OFFERED_MODEL_KEYS)
 
         # Shared state
         self._is_fitted = False
@@ -180,6 +304,8 @@ class SurvivalModel:
         self._evaluation_results = None
         self._global_analysis = None
         self._local_analysis = None
+        # The failure modes the training labels named, or None.
+        self._failure_modes = None
         self.in_features = self.config.get("in_features")
 
         # Stashed DataFrames from fit() for post-fit conversion methods
@@ -187,6 +313,9 @@ class SurvivalModel:
         self._fit_val_df = None
         self._fit_test_df = None
         self._fit_test_labels_df = None
+        # The config as fit() was given it, ranges included: tuning replaces
+        # self.config with the best one, and discovery's retune needs the ranges.
+        self._fit_config = None
 
         # Create backend. The backend reports its own name back into the config,
         # so `get_config()` still answers the question without this file having to
@@ -366,7 +495,8 @@ class SurvivalModel:
 
         To measure the model, give `fit()` a test set it does not train on, as
         `test_df` and `test_labels_df`, and read `get_evaluation_result()`.
-        Validation data is no measure: it decides when training stops.
+        Validation data is no measure: it decides when training stops, or, for a
+        `"coxph"` model, how predictions are calibrated.
 
         **Tuning.** When any config value is a `ContinuousRange`, `IntegerRange`
         or `CategoricalRange`, `fit()` first searches for the best values:
@@ -375,10 +505,20 @@ class SurvivalModel:
            of folds is fixed at 5.
         2. It tries `n_trials` configurations, each drawn from the ranges and
            scored by 5-fold cross-validation: trained on four folds,
-           early-stopped on the fifth, scored on that fifth fold by
-           `hpo_metric`, and averaged over the five.
-        3. It retrains on all the training data with the best configuration,
-           and returns that model's training log.
+           early-stopped on the fifth (a `"coxph"` model does not stop early),
+           scored on that fifth fold by `hpo_metric`, and averaged over the five.
+           Fold models are not calibrated: `calibration` applies to the final
+           training only.
+        3. It retrains on the training units left after `val_split` (all of
+           `train_df` without it) with the best configuration, and returns that
+           model's training log. With validation data, the final training stops
+           early on it, as each fold did, with `epochs` the most it trains (a
+           tuned `"coxph"` or `"deepsurv"` model refuses validation data).
+           Without, a model trained in epochs trains for the tuned epoch count:
+           the median, over the best trial's folds, of the epoch whose weights
+           each fold kept. Every unit then trains the model, for about as long
+           as the folds that chose its settings trained. `best_config["epochs"]`
+           is the count the final training used.
 
         The trials and the best configuration are then available from
         `get_tuning_trials()`. `val_df` and `val_split` do not change how trials
@@ -386,6 +526,15 @@ class SurvivalModel:
         data serves the final training only. With `val_split`, the held-out units
         are set aside first, so the folds are made from the rest. A config
         without ranges trains once, with no cross-validation at all.
+
+        **Calibration.** With `calibration="isotonic"`, the final model's survival
+        curves are calibrated on units it did not train on: the validation data,
+        when given. A tuned `"coxph"` or `"deepsurv"` model refuses validation data
+        and is calibrated on its tuning folds instead: each fold is refitted with the
+        best configuration, trained as the final model trains, and predicts the
+        units it held out, while the final model trains on every unit. A `"coxph"`
+        or `"deepsurv"` model without validation data or tuning is not calibrated,
+        and `fit()` warns.
 
         Each fold that scores a trial also decided when that trial stopped
         training, so trial scores lean optimistic. They rank configurations
@@ -397,20 +546,23 @@ class SurvivalModel:
         not a range to search. The cap changes the labels a model is scored on,
         so trials at different caps could not be compared. Instead:
 
-        1. Every trial runs at the largest candidate (`None`, no cap, counts as
-           largest), so the trials stay comparable.
-        2. With the best configuration, each candidate cap is trained on the same
-           folds and scored by its RMSE, in cycles, against the true remaining
-           life of the held-out training units. The fold models are discarded.
-        3. The cap with the lowest RMSE joins the best configuration, and the
-           final model is trained on all the training data with it, as in step 3
-           above. It is the model `fit()` returns.
+        1. With other ranges, each candidate cap gets its own `n_trials` trials
+           over them, every trial at that cap, on the same folds. Tuning
+           therefore takes `n_trials` times the number of candidates.
+        2. Each cap is judged with the best configuration found at that cap: its
+           fold models are scored by their RMSE, in cycles, against the true
+           remaining life of the held-out training units that failed. Without
+           such a unit, `fit()` raises `ValueError`.
+        3. The cap with the lowest RMSE wins, and the final model is trained
+           with that cap and its best configuration, as in step 3 above. It is
+           the model `fit()` returns.
 
-        Every candidate's RMSE is in `get_tuning_trials().cap_sweep`. That RMSE is
-        against the true remaining life, like the evaluation's `rmse_uncapped`;
-        the evaluation's `rmse` compares with remaining life capped at the chosen
-        `max_rul`. If two caps score nearly alike, you can refit with the one you
-        prefer.
+        Every candidate's RMSE, and the configuration it was judged with, is in
+        `get_tuning_trials().cap_sweep`. That RMSE is against the true remaining
+        life, like the evaluation's `rmse_uncapped`; the evaluation's `rmse`
+        compares with remaining life capped at the chosen `max_rul`. Trial scores
+        compare only between trials at the same cap. If two caps score nearly
+        alike, you can refit with the other one and its configuration.
         `max_rul` may be the only range, in which case only the caps are compared.
         A `ContinuousRange` or `IntegerRange` on `max_rul` raises `ValueError`.
 
@@ -421,8 +573,10 @@ class SurvivalModel:
         inspections, in the unit of `duration`), and step 2 scores each cap only
         on held-out forecasts made with at most that much life left. The best cap
         is then usually near the horizon. `cap_metric` names what step 2 compares
-        by; `"rmse"` is the only value in this version. Both need a
-        `CategoricalRange` on `max_rul` and change nothing but step 2.
+        by; `"rmse"` is the only value in this version, and it needs a
+        `CategoricalRange` on `max_rul`. The trials' scores and the final model's
+        training are unchanged; the model keeps the horizon, and its evaluation
+        also reports `rmse_within_horizon` (see `EvaluationResult`).
 
         ```python
         model = SurvivalModel({
@@ -445,19 +599,36 @@ class SurvivalModel:
         time step). Every column other than `unit`, `cycles`, `duration`,
         `event` and `group` is a feature.
 
+        **Failure modes.** When units fail in different ways and you know which
+        way each failed, `event` can say so: `1`, `2`, ... name the failure mode,
+        `0` a censored unit. A `"coxph"` model then fits one Cox model per mode,
+        with that mode's failures as the events and every other failure censored
+        at the time it happened, so each mode's risk factors are learnt
+        separately. Every setting applies to every mode, and ranges are tuned for
+        each mode's model on its own: `get_tuning_trials()` then returns one result
+        per mode. With a `CategoricalRange` on `max_rul`, each mode's model also
+        chooses its own cap, as above, from its own failures. `test_labels_df`
+        need not carry the modes: remaining life is scored against any failure,
+        and per-mode scores are added only when it does. With `calibration`, the
+        model is calibrated on the survival against every mode, counting any
+        failure in the validation data; the modes there play no part. The analyses
+        are not supported for such a model in this version.
+
         Args:
             train_df: The training data.
             val_df: Validation data, with the same columns as `train_df`. It
-                drives early stopping and the learning-rate reductions, so it is
-                not a fair set to score the model on. Give either `val_df` or
-                `val_split`, not both.
+                drives early stopping and the learning-rate reductions, and the
+                calibration when `calibration` is set; a `"coxph"` model, which has
+                no epochs, uses it only for calibration. So it is not a fair set to
+                score the model on. Give either `val_df` or `val_split`, not both.
             val_split: The fraction of `train_df`'s units (0 to 1) to hold out
                 as validation data instead, split by unit and balanced on event
                 rate and duration.
             test_df: Test samples: rows of feature columns with `unit`, without
                 labels. Needs `test_labels_df`.
             test_labels_df: One row per test unit, with `unit`, `duration` (the
-                remaining life at the unit's last row in `test_df`) and `event`.
+                remaining life at the unit's last row in `test_df`) and `event`
+                (1 for a failure, or the failure mode; 0 if censored).
                 With `test_df`, the model is evaluated after training, and
                 `get_evaluation_result()` returns the scores.
 
@@ -466,16 +637,28 @@ class SurvivalModel:
             training, or of the final training after tuning.
 
         Raises:
-            ValueError: If both `val_df` and `val_split` are given, or if
-                `calibration` is `"isotonic"` and there is no validation data.
+            ValueError: If both `val_df` and `val_split` are given, if
+                `calibration` is `"isotonic"` and the model can be calibrated
+                neither on validation data nor on tuning folds, if a tuned fit
+                that calibrates on its tuning folds (see **Calibration**) is given
+                validation data, or if a `"coxph"` model is given it without
+                `calibration`. With failure modes in `event`: if they are not
+                numbered 1, 2, ... without gaps, or if `test_labels_df` names a
+                mode the training data does not have.
         """
         _check_cap_sweep_keys(self.config)
+        self._fit_config = copy.deepcopy(self.config)
 
         if val_df is not None and val_split is not None:
             raise ValueError(
                 "val_df and val_split are mutually exclusive. "
                 "Provide one or the other, not both."
             )
+
+        modes = _failure_modes(train_df)
+        _check_failure_mode_options(self.config, modes, test_labels_df)
+        _check_validation_data_is_used(self.config, val_df, val_split)
+        self._failure_modes = modes
 
         if val_df is None and val_split is not None:
             from lifespan_predictor_sdk.hpo_io import _stratified_val_split
@@ -488,10 +671,21 @@ class SurvivalModel:
             )
 
         if self.config.get("calibration") == "isotonic" and val_df is None:
-            raise ValueError(
-                "calibration='isotonic' requires validation data. "
-                "Provide val_df or val_split to fit()."
-            )
+            # A tuned Cox or DeepSurv fit calibrates on its tuning folds; an untuned one
+            # without validation data cannot calibrate, and says so.
+            if self.config.get("model_type") not in CROSS_FITTED_MODEL_TYPES:
+                raise ValueError(
+                    "calibration='isotonic' requires validation data. "
+                    "Provide val_df or val_split to fit()."
+                )
+            if not _tunes(self.config):
+                warnings.warn(
+                    "calibration='isotonic' needs validation data or tuning; the model "
+                    "is fitted on every unit without calibration. Give val_split or "
+                    "val_df, or tune with ranges.",
+                    UserWarning,
+                    stacklevel=2,
+                )
 
         training_log = self._backend.fit(
             self,
@@ -534,7 +728,9 @@ class SurvivalModel:
                 `max_payload` in MB (default 6).
 
         Returns:
-            A numpy array of mean times to failure, one per row of `X`.
+            A numpy array of mean times to failure, one per row of `X`. For a
+            model trained on several failure modes, the time to failure from any
+            of them: the area under `predict()`'s curve.
 
         Raises:
             ValueError: If the model has not been fitted.
@@ -559,7 +755,10 @@ class SurvivalModel:
 
         Returns:
             A DataFrame of survival probabilities, indexed by time under the name
-            `duration`, with one column per row of `X`.
+            `duration`, with one column per row of `X`. For a model trained on
+            several failure modes, the probability of having failed from none of
+            them: the product of the per-mode survivals, `S(t) = S₁(t)·S₂(t)···`.
+            `predict_cumulative_incidence()` splits `1 − S(t)` between the modes.
         """
         curves = self._backend.predict(self, X, time_points=time_points)
 
@@ -576,6 +775,82 @@ class SurvivalModel:
         if curves is not None and curves.index.name is None:
             curves.index.name = SURVIVAL_TIME_INDEX_NAME
         return curves
+
+    def predict_cumulative_incidence(self, X):
+        """
+        Predict, for a model trained on several failure modes, each mode's
+        probability of having ended each unit by each time.
+
+        Each curve is that mode's cumulative incidence function (CIF): the
+        probability that the unit has failed from that mode by time `t`, predicted
+        from the end of its history. Where `predict()` says when a unit is likely
+        to fail, this says how that probability is shared between the modes.
+
+        How it is computed. The model follows the cause-specific-hazard strategy
+        of the competing-risks literature: one single-event model per mode, with
+        the other modes' failures censored. Such a model on its own overstates
+        its mode's probability: `1 − Sₖ(t)`, from mode k's model alone, assumes
+        the unit cannot fail from any other mode first. The CIF corrects for
+        survival against every mode: at each step of the time grid, the drop in
+        `S(t)`, the survival against every mode that `predict()` returns, is
+        shared between the modes in proportion to their hazards, so a unit
+        already failed from another mode cannot fail from this one. Hence:
+
+        - the modes' curves sum to `1 − S(t)` at every `t`, so this method and
+          `predict()` always agree;
+        - without calibration, each mode's curve never exceeds `1 − Sₖ(t)`.
+
+        A calibrated model shares the calibrated survival `predict()` returns, in
+        the same proportions. Calibration moves when failures are predicted, not
+        which mode they come from, so a mode's curve can exceed `1 − Sₖ(t)` where
+        calibration predicts failure sooner than the model.
+
+        What raises a mode's rate of failure need not raise its probability in
+        the same way: a feature that raises one mode's hazard can still lower
+        that mode's CIF, by raising another mode's hazard more.
+
+        The most likely mode of each unit at a horizon is the one whose curve is
+        highest at the last time not after it:
+
+        ```python
+        incidence = model.predict_cumulative_incidence(test_df)
+        horizon = 50
+        at_horizon = pd.DataFrame(
+            {mode: cif.loc[:horizon].iloc[-1] for mode, cif in incidence.items()}
+        )
+        most_likely = at_horizon.idxmax(axis=1)  # one mode per unit
+        ```
+
+        With `max_rul`, the grid ends at the cap, so the curves describe
+        failures within it, and the modes sum to less than 1 by the survival left
+        at the cap. Runs the same job as `predict()`.
+
+        Args:
+            X: Feature rows, as for `predict_mean()`.
+
+        Returns:
+            A dict keyed by mode, `{1: DataFrame, 2: DataFrame, ...}`. Each frame
+            is indexed by time under the name `duration`, with one column per
+            unit, exactly as `predict(X)` is.
+
+        Raises:
+            ValueError: If the model has not been fitted, or was trained on one
+                failure mode.
+        """
+        if not self._is_fitted:
+            raise ValueError(
+                "Model must be fitted before prediction. Call fit() first."
+            )
+        if self._failure_modes is None:
+            raise ValueError(
+                "predict_cumulative_incidence() needs a model trained on several "
+                "failure modes; this model was trained on one failure mode."
+            )
+        incidence = self._backend.predict_cumulative_incidence(self, X)
+        for frame in incidence.values():
+            if frame.index.name is None:
+                frame.index.name = SURVIVAL_TIME_INDEX_NAME
+        return incidence
 
     # ------------------------------------------------------------------
     # Evaluation (shared logic)
@@ -596,11 +871,15 @@ class SurvivalModel:
             X: Feature rows, as for `predict_mean()`.
             durations: For each row of `X`, the time to failure or censoring.
             events: For each row of `X`, 1 if the unit failed and 0 if it was
-                censored.
+                censored. Failure modes may be named instead: `k` for a unit that
+                failed from mode k (1, 2, ...). Every metric then counts any
+                failure, and the result's `mode_scores` also splits the RMSEs by
+                the mode each unit failed from.
 
         Returns:
             An `EvaluationResult` with the C-index, RMSE (capped and uncapped),
-            calibration and integrated Brier score.
+            calibration and integrated Brier score, and with failure modes named,
+            the RMSEs per mode.
 
         Raises:
             ValueError: If the model has not been fitted.
@@ -611,7 +890,8 @@ class SurvivalModel:
             )
 
         predictions = np.asarray(self.predict_mean(X))
-        max_rul = self.config.get("max_rul", None)
+        max_rul, mode_caps = self._scoring_cap()
+        horizon = self.config.get("decision_horizon")
 
         # The backend supplies the predictions; `score` applies every metric to
         # them on one basis, so these figures are the ones its tests check.
@@ -620,8 +900,18 @@ class SurvivalModel:
         except Exception as e:
             print(f"  \u26a0\ufe0f  Could not get survival curves: {e}")
             survival_curves, time_grid = None, None
+        # Every metric scores "did it fail?": labels naming failure modes count any
+        # mode as a failure. The modes themselves are kept for the per-mode split,
+        # the competing-risk metrics and the scatter's colours.
+        events = np.asarray(events).astype(int)
         scores = score(
-            durations, events, predictions, survival_curves, time_grid, max_rul
+            durations,
+            (events > 0).astype(int),
+            predictions,
+            survival_curves,
+            time_grid,
+            max_rul,
+            decision_horizon=horizon,
         )
 
         # Competing-risk metrics (backend-specific), on the same capped labels.
@@ -634,12 +924,43 @@ class SurvivalModel:
             self, X, durations_scored, events_scored
         )
 
+        # Each failure mode's share of the error, when the labels name modes.
+        mode_scores = score_by_mode(
+            durations, events, predictions, max_rul, decision_horizon=horizon
+        )
+        scores["events"] = events
+        if mode_caps is not None:
+            # No single cap to score at, so no capped RMSE.
+            scores["rmse"] = None
+            for figures in (mode_scores or {}).values():
+                figures["rmse"] = None
         return EvaluationResult(
             **scores,
+            mode_caps=mode_caps,
+            mode_scores=mode_scores,
             competing_risk_per_risk_cause_specific_c_index=cr_per_risk_c,
             competing_risk_per_risk_antolini=cr_per_risk_antolini,
             competing_risk_per_risk_predictive_c_index=cr_per_risk_predictive,
         )
+
+    def _scoring_cap(self):
+        """The cap this model is scored at, and each mode's cap when there is none.
+
+        A model trained on several failure modes, each of which chose its own cap,
+        is scored at that cap when they all chose the same one. When they differ
+        there is no cap to score at: it is scored against the true remaining life,
+        and the second value names each mode's cap.
+
+        Returns:
+            `(max_rul, None)`, or `(None, {mode: cap})` when the modes' caps differ.
+        """
+        cap = self.config.get("max_rul")
+        if self._failure_modes is None or not isinstance(cap, CategoricalRange):
+            return cap, None
+        caps = self._backend._mode_caps(self)
+        if not caps or len(set(caps.values())) > 1:
+            return None, caps or None
+        return next(iter(caps.values())), None
 
     # ------------------------------------------------------------------
     # Calibration
@@ -666,16 +987,8 @@ class SurvivalModel:
         return self.predict_mean(X)
 
     def _predict_all_rows(self, df):
-        """Return survival curves for every row in df (used by tuning)."""
+        """Uncalibrated survival curves for every row in df (tuning, calibrator fit)."""
         return self._backend._predict_all_rows(self, df)
-
-    def _compute_val_antolini(self, val_df):
-        """Compute Antolini's time-dependent C-index on val_df."""
-        return self._backend._compute_val_antolini(self, val_df)
-
-    def _compute_val_ibs(self, val_df, train_df):
-        """Compute IBS on val_df."""
-        return self._backend._compute_val_ibs(self, val_df, train_df)
 
     def _fit_calibrator_on_df(self, df):
         """Fit isotonic calibrator on df."""
@@ -752,7 +1065,10 @@ class SurvivalModel:
 
         Returns:
             A `TuningTrials`, or None if the config had no ranges and `fit()`
-            did not tune.
+            did not tune. For a model trained on several failure modes, whose
+            modes are tuned one by one, a `ModeTuningTrials`: a dict of each
+            mode's `TuningTrials`, keyed by mode, whose `best_config` is every
+            mode's best config, `{1: {...}, 2: {...}}`.
         """
         return getattr(self, "_tuning_trials", None)
 
@@ -804,8 +1120,8 @@ class SurvivalModel:
             the analysis belongs to the fit, as the training log does.
 
         Raises:
-            ValueError: If the model has not been fitted, or if its `model_type`
-                is not `"coxph"`.
+            ValueError: If the model has not been fitted, if its `model_type`
+                is not `"coxph"`, or if it was trained on several failure modes.
         """
         if not self._is_fitted:
             raise ValueError(
@@ -827,17 +1143,23 @@ class SurvivalModel:
             A `LocalAnalysis`, or None before any prediction.
 
         Raises:
-            ValueError: If the model's `model_type` is not `"coxph"`.
+            ValueError: If the model's `model_type` is not `"coxph"`, or if it
+                was trained on several failure modes.
         """
         self._require_analysis("get_local_analysis")
         return self._local_analysis
 
     def _require_analysis(self, getter):
-        """Refuse an analysis for a model type that has none."""
+        """Refuse an analysis for a model type, or a model, that has none."""
         model_type = self.config.get("model_type")
         if model_type not in ANALYSED_MODEL_TYPES:
             raise ValueError(
                 f"{getter}() is available only for model_type='coxph'; this model "
                 f"is {model_type!r}."
+            )
+        if self._failure_modes is not None:
+            raise ValueError(
+                f"{getter}() is not supported for models trained on several failure "
+                "modes in this version."
             )
 

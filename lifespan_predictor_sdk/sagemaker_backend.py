@@ -45,15 +45,19 @@ def load_tuning_trials(s3, model_data_uri: str, config: dict):
 
     import botocore.exceptions
 
-    from lifespan_predictor_sdk.hpo_io import TrialResult, TuningTrials, without_internal_keys
+    from lifespan_predictor_sdk.hpo_io import (
+        ModeTuningTrials,
+        TrialResult,
+        TuningTrials,
+        without_internal_keys,
+    )
     from lifespan_predictor_sdk.survival_model import CategoricalRange, ContinuousRange, IntegerRange
 
-    # A max_rul range is swept after the trials, not searched by them.
+    # A max_rul range gives each cap its own study; its trials record their cap.
     tuned = [
         key
         for key, value in config.items()
         if isinstance(value, (ContinuousRange, IntegerRange, CategoricalRange))
-        and key != "max_rul"
     ]
 
     bucket = model_data_uri.split("/")[2]
@@ -75,29 +79,53 @@ def load_tuning_trials(s3, model_data_uri: str, config: dict):
             return None
         with open(trials_path) as f:
             recorded = json.load(f)
-        results = []
-        for t in recorded:
-            trial_config = without_internal_keys(t.get("config", {}))
-            results.append(
-                TrialResult(
-                    number=t["number"],
-                    value=t["value"],
-                    params={k: trial_config[k] for k in tuned if k in trial_config},
-                    config=trial_config,
-                    state=t["state"],
-                    fold_scores_list=t.get("fold_scores"),
+
+        def trials_of(records):
+            results = []
+            for t in records:
+                trial_config = without_internal_keys(t.get("config", {}))
+                results.append(
+                    TrialResult(
+                        number=t["number"],
+                        value=t["value"],
+                        params={k: trial_config[k] for k in tuned if k in trial_config},
+                        config=trial_config,
+                        state=t["state"],
+                        fold_scores_list=t.get("fold_scores"),
+                        metric=config.get("hpo_metric", "c-index"),
+                    )
                 )
-            )
-        trials = TuningTrials(results)
+            return TuningTrials(results)
 
         best_config_path = os.path.join(tmpdir, "best_config.json")
+        best_config = None
         if os.path.exists(best_config_path):
             with open(best_config_path) as f:
-                trials.best_config = without_internal_keys(json.load(f))
+                best_config = json.load(f)
+
         cap_sweep_path = os.path.join(tmpdir, "cap_sweep.json")
+        cap_sweep = None
         if os.path.exists(cap_sweep_path):
             with open(cap_sweep_path) as f:
-                trials.cap_sweep = json.load(f)
+                cap_sweep = json.load(f)
+
+        # A model on several failure modes wrote its files keyed by mode.
+        if isinstance(recorded, dict):
+            per_mode = ModeTuningTrials()
+            for mode, records in sorted(recorded.items(), key=lambda kv: int(kv[0])):
+                per_mode[int(mode)] = trials_of(records)
+                if best_config is not None:
+                    per_mode[int(mode)].best_config = without_internal_keys(
+                        best_config[mode]
+                    )
+                if cap_sweep is not None:
+                    per_mode[int(mode)].cap_sweep = cap_sweep.get(mode)
+            return per_mode
+
+        trials = trials_of(recorded)
+        if best_config is not None:
+            trials.best_config = without_internal_keys(best_config)
+        trials.cap_sweep = cap_sweep
         return trials
 
 
@@ -130,6 +158,9 @@ def _evaluation_result_from_metrics(metrics, calibration_curves=None):
         "n_rmse",
         "n_calibration",
         "max_rul",
+        "rmse_within_horizon",
+        "n_rmse_within_horizon",
+        "decision_horizon",
     )
     return EvaluationResult(
         c_index=metrics["c_index"],
@@ -138,6 +169,17 @@ def _evaluation_result_from_metrics(metrics, calibration_curves=None):
         calibration_empirical_cdf=curves.get("empirical_cdf"),
         calibration_sorted_cdf_events=curves.get("sorted_cdf_events"),
         calibration_empirical_cdf_events=curves.get("empirical_cdf_events"),
+        # JSON keys are strings; a failure mode is a number.
+        mode_caps=(
+            {int(mode): cap for mode, cap in metrics["mode_caps"].items()}
+            if metrics.get("mode_caps")
+            else None
+        ),
+        mode_scores=(
+            {int(mode): figures for mode, figures in metrics["mode_scores"].items()}
+            if metrics.get("mode_scores")
+            else None
+        ),
         **{key: metrics.get(key) for key in keys},
     )
 
@@ -261,6 +303,7 @@ class SageMakerBackend:
         # Cache for survival curves from predict_mean
         self._cached_survival_curves = None
         self._cached_time_grid = None
+        self._cached_cumulative_incidence = None
 
         # Merge SageMaker-specific defaults (only if not already set by user)
         if "instance_type" not in config or config["instance_type"] is None:
@@ -453,6 +496,7 @@ class SageMakerBackend:
         train_loss = []
         val_loss = []
         learning_rate = []
+        best_epochs = None
         epochs = model.config.get("epochs")
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -472,6 +516,7 @@ class SageMakerBackend:
                     val_loss = log_data.get("val_loss", [])
                     learning_rate = log_data.get("learning_rate", [])
                     epochs = log_data.get("epochs", epochs)
+                    best_epochs = log_data.get("best_epochs")
             else:
                 print("⚠ Training log not found in model artifact")
                 # Fallback values if log not found
@@ -538,10 +583,13 @@ class SageMakerBackend:
             val_loss=val_loss,
             learning_rate=learning_rate,
             epochs=epochs,
+            best_epochs=best_epochs,
         )
         if tuning_trials is not None:
             model._tuning_trials = tuning_trials
-            if tuning_trials.best_config is not None:
+            # Per-mode best configs are a report, not a config: a model on several
+            # failure modes keeps the config it was given.
+            if tuning_trials.best_config is not None and model._failure_modes is None:
                 # The config is now what the model was trained with.
                 # The job never sees where it runs, so those settings come from
                 # the config it was given.
@@ -759,6 +807,20 @@ class SageMakerBackend:
         )
         self._cached_time_grid = time_grid
 
+        # Each failure mode's incidence, unit by unit as the curves are.
+        # None when the algorithm sent none: a single-risk model, or an older version.
+        parts = [
+            r["cumulative_incidence"] for r in responses if "cumulative_incidence" in r
+        ]
+        self._cached_cumulative_incidence = (
+            {
+                int(mode): np.concatenate([np.asarray(p[mode]) for p in parts], axis=0)
+                for mode in parts[0]
+            }
+            if parts and len(parts) == len(responses)
+            else None
+        )
+
         return self._mean_times(
             model.config["model_type"],
             np.concatenate(all_predictions),
@@ -849,6 +911,41 @@ class SageMakerBackend:
             surv_df = surv_df.reindex(np.asarray(time_points), method="nearest")
 
         return surv_df
+
+    def _mode_caps(self, model):
+        """Each failure mode's chosen ``max_rul``, from the job's per-mode best configs."""
+        from lifespan_predictor_sdk.hpo_io import ModeTuningTrials
+
+        trials = getattr(model, "_tuning_trials", None)
+        if not isinstance(trials, ModeTuningTrials):
+            return None
+        return {
+            mode: config.get("max_rul") for mode, config in trials.best_config.items()
+        }
+
+    def predict_cumulative_incidence(self, model, X, **transform_kwargs):
+        """Each failure mode's cumulative incidence, from the same job as ``predict``.
+
+        The container returns them beside the survival curves for a model trained
+        on several failure modes, so this runs one job and reshapes what
+        came back, exactly as ``predict`` does.
+
+        Returns:
+            ``{mode: DataFrame}``, each indexed by the curves' time grid with one
+            column per unit.
+        """
+        self.predict_mean(model, X, **transform_kwargs)
+        incidence = self._cached_cumulative_incidence
+        if incidence is None or self._cached_time_grid is None:
+            raise RuntimeError(
+                "This algorithm version does not return per-mode probabilities. "
+                "Train the model with a version that does."
+            )
+        grid = np.asarray(self._cached_time_grid)
+        return {
+            mode: pd.DataFrame(np.asarray(curves).T, index=grid)
+            for mode, curves in sorted(incidence.items())
+        }
 
     def get_competing_risk_metrics(self, model, X, durations, events):
         """Not available server-side.

@@ -157,7 +157,8 @@ jobs:
           role-duration-seconds: ${{ vars.AWS_SESSION_SECONDS || '10800' }}
 
       # Runs the notebook with the tested wheel and writes its cleaned outputs
-      # in place.
+      # in place. NOTEBOOK is its path below examples/: its product's folder and
+      # its name. It trains on the ARN written into it, its product's.
       - name: Record the notebook with the tested wheel
         env:
           NOTEBOOK: ${{ matrix.notebook }}
@@ -166,11 +167,17 @@ jobs:
           SAGEMAKER_BUCKET: ${{ vars.SAGEMAKER_BUCKET }}
         run: python scripts/run_cloud_tests.py record "examples/$NOTEBOOK"
 
+      # Kept in its product's folder, so publish puts it back where it belongs.
+      - name: Stage the recording in its folder
+        env:
+          NOTEBOOK: ${{ matrix.notebook }}
+        run: mkdir -p "recording/$(dirname "$NOTEBOOK")" && cp "examples/$NOTEBOOK" "recording/$NOTEBOOK"
+
       - name: Keep the recorded notebook
         uses: actions/upload-artifact@v4
         with:
-          name: recording-${{ matrix.notebook }}
-          path: examples/${{ matrix.notebook }}
+          name: recording-${{ strategy.job-index }}
+          path: recording/
           if-no-files-found: error
 
   publish:
@@ -196,7 +203,7 @@ jobs:
           name: tested-wheel
           path: dist
 
-      # Into examples/, over main's unexecuted copies.
+      # Into examples/<folder>/, over main's unexecuted copies.
       - name: Fetch the recorded notebooks
         uses: actions/download-artifact@v4
         with:

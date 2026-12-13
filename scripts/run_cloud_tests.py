@@ -11,7 +11,8 @@ the local tests, and then the cloud tests against the installed wheel. A local
 failure stops it before anything is billed. The cloud tests start SageMaker
 jobs in your account, and those are billed. With --notebook, a passing run then
 executes the example notebooks in examples/ with the same wheel and keeps their
-cleaned outputs (scripts/record_notebook.py), as a release does.
+cleaned outputs (scripts/record_notebook.py), as a release does. Each trains on
+the ARN written into it: those in examples/paid/ need the paid product.
 
 The release runs the same steps as separate jobs, each one a subcommand:
 
@@ -54,14 +55,19 @@ ARN = re.compile(
 ROOT = Path(__file__).resolve().parent.parent
 CHECK_CREDENTIALS = "import boto3; boto3.client('sts').get_caller_identity()"
 
-# Every example. `run --notebook` records them in this order, and a failure
-# stops the rest; the release records each in a job of its own.
-NOTEBOOKS = [
-    Path("examples") / "sagemaker_training_demo.ipynb",
-    Path("examples") / "sagemaker_coxph_demo.ipynb",
-    Path("examples") / "sagemaker_coxph_fd003_demo.ipynb",
-    Path("examples") / "sagemaker_coxph_horizon_demo.ipynb",
-]
+EXAMPLES = Path("examples")
+
+
+def example_notebooks(root=ROOT):
+    """Every example, relative to `root`: examples/<product>/*.ipynb, a folder per
+    product, each notebook built on its product's ARN. `run --notebook` records
+    them in this order, and a failure stops the rest; the release records each in
+    a job of its own."""
+    return [
+        notebook.relative_to(root)
+        for folder in sorted(p for p in (Path(root) / EXAMPLES).iterdir() if p.is_dir())
+        for notebook in sorted(folder.glob("*.ipynb"))
+    ]
 
 
 def resolve(flag, env, default=DEFAULT_ARN):
@@ -73,10 +79,16 @@ def resolve(flag, env, default=DEFAULT_ARN):
     return arn, match.group(1)
 
 
-def write_github_output(arn, region, env):
+def write_github_output(arn, region, env, root=ROOT):
     """Hand the ARN, its region and the notebooks to later workflow steps, when
-    run by GitHub. The release's notebook matrix is this list."""
-    notebooks = json.dumps([notebook.name for notebook in NOTEBOOKS])
+    run by GitHub. The release's notebook matrix is this list, each a path below
+    examples/: its product's folder and its name."""
+    notebooks = json.dumps(
+        [
+            notebook.relative_to(EXAMPLES).as_posix()
+            for notebook in example_notebooks(root)
+        ]
+    )
     with open(env["GITHUB_OUTPUT"], "a") as output:
         output.write(f"arn={arn}\nregion={region}\nnotebooks={notebooks}\n")
 
@@ -200,10 +212,11 @@ def cloud(arn, region, pytest_args, env, root=ROOT, workdir=None, runner=None):
 
 def record(arn, region, notebook, env, root=ROOT, workdir=None, runner=None):
     """Record one example notebook with the wheel in dist/. Billed."""
-    if Path(notebook) not in NOTEBOOKS:
+    examples = example_notebooks(root)
+    if Path(notebook) not in examples:
         raise SystemExit(
             f"Not an example notebook: {notebook}. "
-            f"The examples are {', '.join(map(str, NOTEBOOKS))}."
+            f"The examples are {', '.join(map(str, examples))}."
         )
     _require_python()
     _require_role(env)
@@ -236,7 +249,7 @@ def run(
         return code
 
     venv.check([venv.bin("pip"), "install", "nbclient", "ipykernel"])
-    for example in NOTEBOOKS:
+    for example in example_notebooks(root):
         code = venv.record(example, cloud_env)
         if code:
             return code
