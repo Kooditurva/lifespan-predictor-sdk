@@ -30,6 +30,9 @@ class EvaluationResult:
             `max_rul`.
         rmse_uncapped: The same, against their true remaining life. Without
             `max_rul` it equals `rmse`.
+        rmse_within_horizon: With `decision_horizon`, RMSE against the true
+            remaining life over the units that failed with at most that much
+            life left. None without a horizon, or with no such unit.
         ibs: Integrated Brier score of the survival curves; lower is better.
         ibs_classification: A plain-words reading of `ibs`.
         calibration_bias: How far the predicted probabilities are from the
@@ -42,6 +45,21 @@ class EvaluationResult:
         n_calibration: How many units the calibration bias was computed over:
             those that failed within `max_rul`.
         max_rul: The model's `max_rul`, or None.
+        n_rmse_within_horizon: How many units `rmse_within_horizon` was
+            computed over; None without a horizon.
+        decision_horizon: The model's `decision_horizon`, or None.
+        mode_caps: For a model trained on several failure modes whose modes'
+            models chose different caps, each mode's cap, `{mode: max_rul}`. There
+            is then no cap to score at: every figure is against the true
+            remaining life, and `rmse` is None. None otherwise.
+        mode_scores: When the labels name the failure mode each unit failed
+            from, the all-cause prediction's RMSEs over each mode's failures:
+            `{mode: {"rmse", "rmse_uncapped", "rmse_within_horizon",
+            "n_rmse_within_horizon", "n_rmse"}}`, each scored as the field of
+            the same name but over only that mode's units. It shows whether one
+            mode's failures carry most of the error: the modes' `n`-weighted
+            squared RMSEs average to the all-cause RMSE squared. A mode with no
+            failure has no entry. None when the labels name no mode.
 
     ## How the metrics are scored
 
@@ -57,12 +75,21 @@ class EvaluationResult:
     - **`rmse_uncapped`** compares the same units' predictions with their true
       remaining life. A smaller cap always scores better on `rmse`, so use
       `rmse` to compare models that share a cap, and `rmse_uncapped` to compare
-      caps or to judge forecasts for units far from failure. No other metric
-      has an uncapped version: the model's curves end at `max_rul`.
+      caps or to judge forecasts for units far from failure.
+    - **`rmse_within_horizon`**, when the model has a `decision_horizon`, is
+      RMSE against the true remaining life over the units that failed with at
+      most that much life left: the forecasts you act on. No model's cap enters
+      it, so it compares models with different caps on the question you stated.
+      Units with more life left, and units censored in the data, are not in it.
+    - No other metric has an uncapped or within-horizon version: the model's
+      curves end at `max_rul`.
     - **The calibration bias** compares each unit's predicted probability of
       having failed by its true time against an even spread, which holds only
       for units whose failure was observed. It therefore uses the units that
-      failed within `max_rul`.
+      failed within `max_rul`. With `max_rul` set, each one's probability is
+      taken relative to its probability of failing within `max_rul` at all,
+      which spreads evenly for a well-calibrated model; so does the calibration
+      curve drawn over the units that failed.
 
     `print_metrics()` and `report()` say how many units were scored and how
     many were capped, and the counts are on the result and in `get_metrics()`.
@@ -100,12 +127,25 @@ class EvaluationResult:
         n_rmse=None,
         n_calibration=None,
         rmse_uncapped=None,
+        rmse_within_horizon=None,
+        n_rmse_within_horizon=None,
+        decision_horizon=None,
+        mode_caps=None,
+        mode_scores=None,
     ):
         import numpy as np
 
         self.c_index = c_index
         self.rmse = rmse
         self.rmse_uncapped = rmse_uncapped
+        self.rmse_within_horizon = rmse_within_horizon
+        self.n_rmse_within_horizon = n_rmse_within_horizon
+        self.decision_horizon = decision_horizon
+        # Each failure mode's cap, when a model trained on several failure modes has
+        # different ones: then there is no cap to score at, and no `rmse`.
+        self.mode_caps = mode_caps
+        # The all-cause prediction's RMSEs over each failure mode's units.
+        self.mode_scores = mode_scores
         self.predictions = predictions
         self.mask_rmse = mask_rmse
         self.y_test = y_test
@@ -174,6 +214,8 @@ class EvaluationResult:
         metrics = {"c_index": self.c_index, "rmse": self.rmse}
         if self.rmse_uncapped is not None:
             metrics["rmse_uncapped"] = self.rmse_uncapped
+        if self.rmse_within_horizon is not None:
+            metrics["rmse_within_horizon"] = self.rmse_within_horizon
         if self.ipcw_c_index is not None:
             metrics["ipcw_c_index"] = self.ipcw_c_index
         if self.antolini_c_index is not None:
@@ -182,7 +224,17 @@ class EvaluationResult:
             metrics["ibs"] = self.ibs
         if self.calibration_bias is not None:
             metrics["calibration_bias"] = self.calibration_bias
-        for name in ("n_scored", "n_capped", "n_rmse", "n_calibration", "max_rul"):
+        for name in (
+            "n_scored",
+            "n_capped",
+            "n_rmse",
+            "n_calibration",
+            "max_rul",
+            "n_rmse_within_horizon",
+            "decision_horizon",
+            "mode_caps",
+            "mode_scores",
+        ):
             if getattr(self, name) is not None:
                 metrics[name] = getattr(self, name)
         if self.competing_risk_per_risk_cause_specific_c_index is not None:
@@ -228,6 +280,15 @@ class EvaluationResult:
             if self.rmse_uncapped is not None:
                 their = "its" if capped == 1 else "their"
                 text += f" The uncapped RMSE uses {their} true remaining life."
+        if self.mode_caps:
+            caps = ", ".join(
+                f"failure mode {k}: {'none' if c is None else c}"
+                for k, c in sorted(self.mode_caps.items())
+            )
+            text += (
+                f" The failure modes' models use different caps ({caps}), so there is "
+                "no capped RMSE; every figure is against the true remaining life."
+            )
         if self.n_rmse is not None and self.n_rmse < n:
             text += f" RMSE uses the {self.n_rmse} that failed."
         if (
@@ -239,8 +300,27 @@ class EvaluationResult:
             text += (
                 f" Calibration bias uses the {self.n_calibration} that failed{within}."
             )
+        text += self._within_horizon_basis()
         return textwrap.wrap(
             text, width=76, initial_indent="  ", subsequent_indent="  "
+        )
+
+    def _within_horizon_basis(self):
+        """The basis sentence for `rmse_within_horizon`; empty without a horizon."""
+        if self.decision_horizon is None or self.n_rmse_within_horizon is None:
+            return ""
+        h = self.decision_horizon
+        h = int(h) if float(h).is_integer() else h
+        n = self.n_rmse_within_horizon
+        if not n:
+            return (
+                f" RMSE within horizon: none, as no unit that failed has at most {h} "
+                "left."
+            )
+        units = "unit" if n == 1 else "units"
+        return (
+            f" RMSE within horizon uses the true remaining life of the {n} {units} "
+            f"that failed with at most {h} left."
         )
 
     def _reports_two_rmses(self):
@@ -305,8 +385,23 @@ class EvaluationResult:
                 f"  RMSE (uncapped):      {self.rmse_uncapped:.4f}  (against the true "
                 "remaining life)"
             )
+        elif self.rmse is None and self.mode_caps:
+            print(
+                "  RMSE:                 none  (no capped RMSE: the failure modes' "
+                "models use different caps)"
+            )
+            if self.rmse_uncapped is not None:
+                print(
+                    f"  RMSE (uncapped):      {self.rmse_uncapped:.4f}  (against the "
+                    "true remaining life)"
+                )
         else:
             print(f"  RMSE:                 {self.rmse:.4f}  (lower is better)")
+        if self.rmse_within_horizon is not None:
+            print(
+                f"  RMSE within horizon:  {self.rmse_within_horizon:.4f}  (against the "
+                "true remaining life, where you act)"
+            )
         if self.ibs is not None:
             label = f"  ({self.ibs_classification})" if self.ibs_classification else ""
             print(
@@ -321,6 +416,7 @@ class EvaluationResult:
             print(
                 f"  Calibration bias:     {self.calibration_bias:.4f}  (closer to 0 is better){label}"
             )
+        self._print_mode_scores()
         if (
             self.competing_risk_per_risk_cause_specific_c_index is not None
             or self.competing_risk_per_risk_antolini is not None
@@ -369,6 +465,30 @@ class EvaluationResult:
                         self.competing_risk_per_risk_antolini, start=1
                     ):
                         print(f"      Risk {k}: {_fmt(c)}")
+
+    def _print_mode_scores(self):
+        """Each failure mode's RMSEs, under their own heading; nothing without modes."""
+        if not self.mode_scores:
+            return
+        print("=== By failure mode ===")
+        print("  The all-cause prediction, scored on each mode's failures:")
+        for k, figures in sorted(self.mode_scores.items()):
+            parts = [f"{figures['n_rmse']} failed"]
+            if figures["rmse"] is not None and self._reports_two_rmses():
+                parts.append(f"RMSE (capped) {figures['rmse']:.4f}")
+                parts.append(f"RMSE (uncapped) {figures['rmse_uncapped']:.4f}")
+            elif figures["rmse"] is not None:
+                parts.append(f"RMSE {figures['rmse']:.4f}")
+            else:
+                parts.append(f"RMSE (uncapped) {figures['rmse_uncapped']:.4f}")
+            if figures["n_rmse_within_horizon"] is not None:
+                within = figures["rmse_within_horizon"]
+                parts.append(
+                    "RMSE within horizon "
+                    + ("none" if within is None else f"{within:.4f}")
+                    + f" ({figures['n_rmse_within_horizon']} units)"
+                )
+            print(f"  Mode {k}: " + ", ".join(parts))
 
     def plot_predictions(self, figsize=(8, 6)):
         """Scatter plot of actual against predicted times, for the units that failed.
@@ -1045,11 +1165,13 @@ class TrainingLog:
         epochs: The configured maximum number of epochs.
         num_epochs: The number of epochs trained, fewer than `epochs` if
             training stopped early.
-        best_epochs: The epoch with the lowest validation loss, whose weights
-            the model keeps; None without validation data.
+        best_epochs: The epoch whose weights the model keeps; None without
+            validation data.
     """
 
-    def __init__(self, train_loss, learning_rate, epochs, val_loss=None):
+    def __init__(
+        self, train_loss, learning_rate, epochs, val_loss=None, best_epochs=None
+    ):
         self.train_loss = train_loss
         self.learning_rate = learning_rate
         self.epochs = epochs
@@ -1057,10 +1179,8 @@ class TrainingLog:
 
         # Automatically determine num_epochs. This is the number of epochs trained.
         self.num_epochs = len(self.train_loss)
-        if self.val_loss:
-            self.best_epochs = int(self.val_loss.index(min(self.val_loss)) + 1)
-        else:
-            self.best_epochs = None
+        # Training reports the kept epoch; the losses cannot tell it.
+        self.best_epochs = best_epochs
         self._val_c_index = None
 
     def to_pandas(self):

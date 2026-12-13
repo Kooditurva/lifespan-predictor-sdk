@@ -27,6 +27,7 @@ subscription is what grants access to it.
 | Product | Region | Algorithm ARN |
 |---|---|---|
 | Free Tier Lifespan Predictor | `eu-west-1` | `arn:aws:sagemaker:eu-west-1:985815980388:algorithm/free-tier-lifespan-predictor-m-61cb7b65231331099f089cbf75f4410e` |
+| Lifespan Predictor | `eu-west-1` | `arn:aws:sagemaker:eu-west-1:985815980388:algorithm/lifespan-predictor-mp-1-3-0-33027b24c93538a1b3138231915c3e1d` |
 
 To find the ARN in the AWS console instead: open **AWS Marketplace → Manage
 subscriptions**, choose the product, then **Continue to configuration**, and
@@ -38,10 +39,10 @@ You pay AWS for the SageMaker instances your jobs run on, with either product.
 
 ```bash
 # Install the wheel directly
-pip install "https://github.com/kooditurva/lifespan-predictor-sdk/releases/download/v1.2.0.post1/lifespan_predictor-1.2.0.post1-py3-none-any.whl"
+pip install "https://github.com/kooditurva/lifespan-predictor-sdk/releases/download/v1.3.0/lifespan_predictor-1.3.0-py3-none-any.whl"
 
 # Or add to an existing uv project
-uv add "lifespan-predictor @ git+https://github.com/kooditurva/lifespan-predictor-sdk@v1.2.0.post1"
+uv add "lifespan-predictor @ git+https://github.com/kooditurva/lifespan-predictor-sdk@v1.3.0"
 ```
 
 See the [Releases page](https://github.com/kooditurva/lifespan-predictor-sdk/releases)
@@ -174,34 +175,52 @@ driver, and cluster units whose risk has the same explanation.
 
 ## Examples
 
-[`sagemaker_training_demo.ipynb`](examples/sagemaker_training_demo.ipynb) runs the
-whole workflow on NASA's turbofan engine data: training, evaluation with
-calibration curves, a SageMaker model, batch transform, scoring, and a real-time
-endpoint, then cleanup. It fits the free tier, needs the environment variables
-from the [Quick Start](#quick-start), and submits billed SageMaker jobs.
+The notebooks in [`examples/free/`](examples/free) run on the free tier. Each needs
+the environment variables from the [Quick Start](#quick-start) and submits billed
+SageMaker jobs.
+
+[`sagemaker_coxph_demo.ipynb`](examples/free/sagemaker_coxph_demo.ipynb) runs the
+whole workflow with the `coxph` model on NASA's turbofan engine data. It tunes the
+model's penalty, reads both analyses, creates a SageMaker model, runs a batch
+transform and explains what drives each engine's risk, scores the predictions,
+predicts through a real-time endpoint, and cleans up: three training jobs, two
+batch transforms and an endpoint.
 
 [See it with the output of the run that tested
-v1.2.0.post1](https://github.com/Kooditurva/lifespan-predictor-sdk/blob/v1.2.0.post1/examples/sagemaker_training_demo.ipynb)
+v1.3.0](https://github.com/Kooditurva/lifespan-predictor-sdk/blob/v1.3.0/examples/free/sagemaker_coxph_demo.ipynb)
 before running it yourself.
 
-[`sagemaker_coxph_demo.ipynb`](examples/sagemaker_coxph_demo.ipynb) does the same
-with the `coxph` model. It tunes its penalty, reads both analyses on the same
-turbofan data, and explains what drives each engine's risk. It fits the free tier
-too, and submits billed SageMaker jobs: three training jobs and one batch
-transform.
-
-[`sagemaker_coxph_fd003_demo.ipynb`](examples/sagemaker_coxph_fd003_demo.ipynb)
+[`sagemaker_coxph_fd003_demo.ipynb`](examples/free/sagemaker_coxph_fd003_demo.ipynb)
 trains the same model on FD003, whose engines fail in one of two ways, and finds
 the two failure modes: it groups the sensors with `feature_groups()`, clusters
 the riskiest engines by their explanations with `cluster_units()`, and checks
-the clusters against the raw sensor drift. One training job and one batch
-transform.
+the clusters against the raw sensor drift. It then clusters the training
+engines' explanations at failure to label each with its mode, trains one Cox
+model per mode, and compares its test scores with the single model's.
+`predict_cumulative_incidence()` splits each engine's failure probability
+between the modes, the curves adding up to `1 − S(t)`. Two training jobs and
+four batch transforms.
 
-[`sagemaker_coxph_horizon_demo.ipynb`](examples/sagemaker_coxph_horizon_demo.ipynb)
+[`sagemaker_coxph_horizon_demo.ipynb`](examples/free/sagemaker_coxph_horizon_demo.ipynb)
 lets `fit()` choose the RUL cap `max_rul` from a set of candidates, compared only on
 forecasts within a `decision_horizon`: the remaining life you plan maintenance
 around. One training job tunes, chooses the cap, trains and scores; nothing is
 deployed.
+
+The notebooks in [`examples/paid/`](examples/paid) need the paid product, which
+trains the DeepSurv model; the free tier trains the Cox model only.
+
+[`sagemaker_deepsurv_demo.ipynb`](examples/paid/sagemaker_deepsurv_demo.ipynb) runs the whole
+workflow with the `deepsurv` model on FD001: it tunes the network, creates a
+SageMaker model, runs a batch transform, scores the predictions, predicts through
+a real-time endpoint, and cleans up. [See it with the output of the run that
+tested v1.3.0](https://github.com/Kooditurva/lifespan-predictor-sdk/blob/v1.3.0/examples/paid/sagemaker_deepsurv_demo.ipynb).
+
+[`sagemaker_deepsurv_fd003_modes_demo.ipynb`](examples/paid/sagemaker_deepsurv_fd003_modes_demo.ipynb)
+labels FD003's training engines with the failure mode their sensors drifted
+towards and trains one DeepSurv model per mode. One training job
+and two batch transforms. [See it with the output of the run that tested
+v1.3.0](https://github.com/Kooditurva/lifespan-predictor-sdk/blob/v1.3.0/examples/paid/sagemaker_deepsurv_fd003_modes_demo.ipynb).
 
 ## Running the Tests
 
@@ -218,8 +237,8 @@ python scripts/run_cloud_tests.py
 It builds the wheel, installs it in a fresh virtual environment, runs the local
 tests, and then the cloud tests against the installed wheel. The cloud tests
 start SageMaker training and batch transform jobs in your account, which are
-billed. With `--notebook` it then runs the three notebooks in `examples/` too,
-as a release does. Without `SAGEMAKER_ALGORITHM_ARN` it uses the free tier's ARN in
+billed. With `--notebook` it then runs the notebooks in `examples/` too, as a
+release does; those in `examples/paid/` need the paid product. Without `SAGEMAKER_ALGORITHM_ARN` it uses the free tier's ARN in
 `eu-west-1`. Arguments after `--` go to pytest, for example
 `python scripts/run_cloud_tests.py -- -k inference`.
 

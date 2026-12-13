@@ -32,13 +32,9 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-# Every example the run recorded, committed under the tag.
-NOTEBOOKS = [
-    "examples/sagemaker_training_demo.ipynb",
-    "examples/sagemaker_coxph_demo.ipynb",
-    "examples/sagemaker_coxph_fd003_demo.ipynb",
-    "examples/sagemaker_coxph_horizon_demo.ipynb",
-]
+# The recorded examples, a folder per product, committed under the tag. The
+# folder holds the notebooks alone, so it is staged whole.
+EXAMPLES = "examples"
 # A runner has no git identity, and the commit and the annotated tag both need one.
 AS_BOT = [
     "git",
@@ -134,7 +130,7 @@ def draft(version, algorithm_arn, tested_commit, run=_run, root=ROOT):
     state = check(version, run)
 
     tag = f"v{version}"
-    _must(run, ["git", "add", *NOTEBOOKS])
+    _must(run, ["git", "add", EXAMPLES])
     _must(
         run,
         [

@@ -1459,6 +1459,8 @@ def capped_labels(durations, events, max_rul=None):
         durations: For each unit, the time to failure or censoring.
         events: For each unit, nonzero if it failed and 0 if it was censored.
         max_rul: The model's prediction horizon, or None for no cap.
+        decision_horizon: The remaining life within which forecasts are acted on,
+            or None.
 
     Returns:
         A tuple `(durations, events, capped)`: the durations capped at `max_rul`,
@@ -1473,6 +1475,27 @@ def capped_labels(durations, events, max_rul=None):
     return np.minimum(durations, max_rul), np.where(capped, 0, events), capped
 
 
+def _rmse_within_horizon(durations, predictions, mask_rmse, decision_horizon):
+    """RMSE against the true duration over the failed units within the horizon (#311)."""
+    if decision_horizon is None:
+        return {
+            "rmse_within_horizon": None,
+            "n_rmse_within_horizon": None,
+            "decision_horizon": None,
+        }
+    within = mask_rmse & (durations <= decision_horizon)
+    n_within = int(np.sum(within))
+    return {
+        "rmse_within_horizon": (
+            float(rmse_score(durations[within], predictions[within]))
+            if n_within
+            else None
+        ),
+        "n_rmse_within_horizon": n_within,
+        "decision_horizon": decision_horizon,
+    }
+
+
 def score(
     durations,
     events,
@@ -1480,6 +1503,7 @@ def score(
     survival_curves=None,
     time_grid=None,
     max_rul=None,
+    decision_horizon=None,
 ):
     """Score predictions against labels, every metric on one basis.
 
@@ -1490,7 +1514,12 @@ def score(
     units against their true durations. Calibration is over the units that failed
     within `max_rul`, since it compares each unit's predicted CDF at its true
     time against a uniform spread, which holds only where the failure was
-    observed.
+    observed. With `max_rul` set, each is scored relative to the cap,
+    `F(T) / F(max_rul)`, which is uniform for a calibrated model.
+
+    With `decision_horizon`, `rmse_within_horizon` is RMSE over the units that
+    failed with a true duration at most the horizon, against that true duration,
+    and `n_rmse_within_horizon` is how many there were. No other metric changes.
 
     Args:
         durations: For each unit, the time to failure or censoring.
@@ -1508,8 +1537,9 @@ def score(
         `rmse_uncapped`, `antolini_c_index`, `ibs` and `ibs_classification`, the `calibration_*`
         values and curves, the `predictions`, the scored durations as `y_test`,
         the observed `events`, the `capped` and `mask_rmse` masks,
-        `n_calibration` and `max_rul`. A metric that could not be computed is
-        None.
+        `n_calibration` and `max_rul`, and `rmse_within_horizon`,
+        `n_rmse_within_horizon` and `decision_horizon`. A metric that could not
+        be computed is None.
     """
     predictions = np.asarray(predictions)
     durations = np.asarray(durations, dtype=float)
@@ -1528,6 +1558,7 @@ def score(
         # The same units against their true durations, so models with different
         # caps can be compared (issue #285).
         "rmse_uncapped": rmse_score(durations[mask_rmse], predictions[mask_rmse]),
+        **_rmse_within_horizon(durations, predictions, mask_rmse, decision_horizon),
         "predictions": predictions,
         "mask_rmse": mask_rmse,
         "y_test": durations_scored,
@@ -1555,7 +1586,7 @@ def score(
     try:
         result.update(
             _scored_calibration(
-                durations_scored, mask_calibration, survival_curves, time_grid
+                durations_scored, mask_calibration, survival_curves, time_grid, max_rul
             )
         )
     except Exception as e:
@@ -1579,10 +1610,67 @@ def score(
     return result
 
 
-def _scored_calibration(durations, mask_calibration, survival_curves, time_grid):
+def score_by_mode(durations, events, predictions, max_rul=None, decision_horizon=None):
+    """The RMSEs of `score`, split by the failure mode that ended each unit.
+
+    `events` names modes when a nonzero value other than 1 is in it: `k` for a
+    unit that failed from mode k, 0 for a censored one. Each mode's figures are
+    `score`'s RMSEs over only the units that failed from it, so the modes' `n`-
+    weighted squared RMSEs average to the all-cause RMSE squared.
+
+    Args:
+        durations: For each unit, the time to failure or censoring.
+        events: For each unit, the mode it failed from, or 0 if censored.
+        predictions: For each unit, its predicted mean time to failure.
+        max_rul: The cap `rmse` is scored at, or None for no cap.
+        decision_horizon: The horizon `rmse_within_horizon` is scored within.
+
+    Returns:
+        `{mode: {"rmse", "rmse_uncapped", "rmse_within_horizon",
+        "n_rmse_within_horizon", "n_rmse"}}` for each mode with a failure, or
+        None when `events` names no mode.
+    """
+    events = np.asarray(events).astype(int)
+    modes = sorted(int(k) for k in np.unique(events) if k != 0)
+    if not any(k != 1 for k in modes):
+        return None
+    durations = np.asarray(durations, dtype=float)
+    predictions = np.asarray(predictions, dtype=float)
+    durations_scored, _, _ = capped_labels(durations, events, max_rul)
+    by_mode = {}
+    for k in modes:
+        failed = events == k
+        within = _rmse_within_horizon(durations, predictions, failed, decision_horizon)
+        by_mode[k] = {
+            "rmse": float(rmse_score(durations_scored[failed], predictions[failed])),
+            "rmse_uncapped": float(rmse_score(durations[failed], predictions[failed])),
+            "rmse_within_horizon": within["rmse_within_horizon"],
+            "n_rmse_within_horizon": within["n_rmse_within_horizon"],
+            "n_rmse": int(failed.sum()),
+        }
+    return by_mode
+
+
+def _cdf_at(times, survival_curves, time_grid):
+    """Each unit's predicted CDF at its own time, interpolated linearly."""
+    return 1.0 - np.array(
+        [np.interp(t, time_grid, curve) for t, curve in zip(times, survival_curves)],
+        dtype=np.float64,
+    )
+
+
+def _scored_calibration(
+    durations, mask_calibration, survival_curves, time_grid, max_rul=None
+):
     """The calibration curve over every unit, and the bias over the units in
     `mask_calibration`. Calibration compares F(T) with a uniform spread, which
-    holds only where the failure was observed, so the bias needs at least two."""
+    holds only where the failure was observed, so the bias needs at least two.
+
+    With `max_rul`, those are the units that failed within it, and for a
+    calibrated model their F(T) is uniform only on [0, F(max_rul)]. Each is
+    scored relative to the cap, F(T) / F(max_rul), which is uniform for a
+    calibrated model; a unit whose curve gives no chance of failing within the
+    cap is left out."""
     sorted_cdf, empirical_cdf = calibration_curve_data_from_survival(
         durations, survival_curves, time_grid
     )
@@ -1590,11 +1678,17 @@ def _scored_calibration(durations, mask_calibration, survival_curves, time_grid)
         "calibration_sorted_cdf": sorted_cdf.tolist(),
         "calibration_empirical_cdf": empirical_cdf.tolist(),
     }
-    if np.sum(mask_calibration) < 2:
+    failed_curves = survival_curves[mask_calibration]
+    values = _cdf_at(durations[mask_calibration], failed_curves, time_grid)
+    if max_rul is not None:
+        at_cap = _cdf_at(np.full(len(values), float(max_rul)), failed_curves, time_grid)
+        possible = at_cap > 1e-9
+        values = np.minimum(values[possible] / at_cap[possible], 1.0)
+    scored["n_calibration"] = len(values)
+    if len(values) < 2:
         return scored
-    sorted_cdf, empirical_cdf = calibration_curve_data_from_survival(
-        durations[mask_calibration], survival_curves[mask_calibration], time_grid
-    )
+    sorted_cdf = np.sort(values)
+    empirical_cdf = np.arange(1, len(values) + 1, dtype=np.float64) / len(values)
     mean_cdf = float(np.mean(sorted_cdf))
     scored.update(
         calibration_bias=float(calibration_bias(sorted_cdf, empirical_cdf)),
