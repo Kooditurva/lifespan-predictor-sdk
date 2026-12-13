@@ -10,3 +10,4 @@
 - A config key that only another model type reads is refused, not ignored.
 - Examples ship per product: `examples/free/` holds the Cox demos, whose FD003 demo now labels the training engines' failure modes from the Cox model's explanations and fits one Cox model per mode; `examples/paid/` holds the DeepSurv demo and one DeepSurv model per FD003 failure mode.
 - Fixes: units beyond `max_rul` train and validate as censored at it; early stopping always watches the validation loss; `best_epochs` names the epoch whose weights the model keeps.
+- NASA's PHM bucket no longer serves the datasets: `download_nasa_dataset` fetches C-MAPSS from NASA's open data portal instead, checking the archive's SHA-256, and `version='ncmapss'` says N-CMAPSS is unavailable from NASA rather than failing on an error page.
