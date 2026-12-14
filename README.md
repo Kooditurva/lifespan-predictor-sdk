@@ -26,7 +26,7 @@ subscription is what grants access to it.
 
 | Product | Region | Algorithm ARN |
 |---|---|---|
-| Free Tier Lifespan Predictor | `eu-west-1` | `arn:aws:sagemaker:eu-west-1:985815980388:algorithm/free-tier-lifespan-predictor-m-61cb7b65231331099f089cbf75f4410e` |
+| Free Tier Lifespan Predictor | `eu-west-1` | `arn:aws:sagemaker:eu-west-1:985815980388:algorithm/free-tier-lifespan-predictor-m-ed0b5763c9ee3797904ec2bf30f52d53` |
 | Lifespan Predictor | `eu-west-1` | `arn:aws:sagemaker:eu-west-1:985815980388:algorithm/lifespan-predictor-mp-1-3-0-33027b24c93538a1b3138231915c3e1d` |
 
 To find the ARN in the AWS console instead: open **AWS Marketplace → Manage
@@ -75,7 +75,7 @@ dataset. The ARN below is the free tier's in `eu-west-1`; use the one for your
 product and region.
 
 ```bash
-export SAGEMAKER_ALGORITHM_ARN='arn:aws:sagemaker:eu-west-1:985815980388:algorithm/free-tier-lifespan-predictor-m-61cb7b65231331099f089cbf75f4410e'
+export SAGEMAKER_ALGORITHM_ARN='arn:aws:sagemaker:eu-west-1:985815980388:algorithm/free-tier-lifespan-predictor-m-ed0b5763c9ee3797904ec2bf30f52d53'
 export SAGEMAKER_ROLE_ARN='arn:aws:iam::ACCOUNT:role/service-role/YOUR-SageMaker-ExecutionRole'
 # Optional: the S3 bucket for training data and model artifacts. Without it,
 # SageMaker's default bucket for your account and region is used.
@@ -215,12 +215,6 @@ workflow with the `deepsurv` model on FD001: it tunes the network, creates a
 SageMaker model, runs a batch transform, scores the predictions, predicts through
 a real-time endpoint, and cleans up. [See it with the output of the run that
 tested v1.3.0](https://github.com/Kooditurva/lifespan-predictor-sdk/blob/v1.3.0/examples/paid/sagemaker_deepsurv_demo.ipynb).
-
-[`sagemaker_deepsurv_fd003_modes_demo.ipynb`](examples/paid/sagemaker_deepsurv_fd003_modes_demo.ipynb)
-labels FD003's training engines with the failure mode their sensors drifted
-towards and trains one DeepSurv model per mode. One training job
-and two batch transforms. [See it with the output of the run that tested
-v1.3.0](https://github.com/Kooditurva/lifespan-predictor-sdk/blob/v1.3.0/examples/paid/sagemaker_deepsurv_fd003_modes_demo.ipynb).
 
 ## Running the Tests
 
