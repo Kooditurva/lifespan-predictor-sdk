@@ -93,21 +93,19 @@ def test_batch_transform_fails_gracefully_on_model_load_error(algorithm_arn):
 
     else:
         # No existing artifacts - train a minimal model
-        print(
-            "No existing model artifacts provided. Training minimal model (1 epoch)..."
-        )
+        print("No existing model artifacts provided. Training a minimal model...")
+        # The Cox model: the release run tests against the free tier, which trains
+        # nothing else. Untuned, it trains in one fit.
         train_config = {
-            "model_type": "deepsurv",
+            "model_type": "coxph",
             "backend": "sagemaker",
             "algorithm_arn": algorithm_arn,
             "instance_type": "ml.m5.large",
-            "num_nodes": [24],
-            "epochs": 1,  # Minimal training just to get model artifacts
         }
 
         model_obj = SurvivalModel(train_config)
 
-        # Train quickly (1 epoch) just to get model artifacts
+        # Train quickly just to get model artifacts
         from lifespan_predictor_sdk.data_loader import get_nasa_train_dataframe
 
         train_df = get_nasa_train_dataframe(data_dir, datasets=[1])
