@@ -186,6 +186,15 @@ def _test_labels_carry_modes(test_labels_df) -> bool:
     return bool(((test_labels_df["event"] != 0) & (test_labels_df["event"] != 1)).any())
 
 
+def _check_mode_numbering(modes):
+    """Refuse failure modes not numbered 1..N without gaps."""
+    if modes != list(range(1, len(modes) + 1)):
+        raise ValueError(
+            f"Failure modes in `event` must be numbered 1, 2, ... without gaps (0 for "
+            f"a censored unit); got {modes}."
+        )
+
+
 def _check_failure_mode_options(config: dict, modes, test_labels_df):
     """Refuse what a model on several failure modes does not support.
 
@@ -195,11 +204,7 @@ def _check_failure_mode_options(config: dict, modes, test_labels_df):
     """
     if modes is None or config.get("model_type") != "coxph":
         return
-    if modes != list(range(1, len(modes) + 1)):
-        raise ValueError(
-            f"Failure modes in `event` must be numbered 1, 2, ... without gaps (0 for "
-            f"a censored unit); got {modes}."
-        )
+    _check_mode_numbering(modes)
     if _test_labels_carry_modes(test_labels_df):
         unknown = sorted(
             set(int(e) for e in test_labels_df["event"] if e != 0) - set(modes)
@@ -1065,10 +1070,14 @@ class SurvivalModel:
 
         Returns:
             A `TuningTrials`, or None if the config had no ranges and `fit()`
-            did not tune. For a model trained on several failure modes, whose
-            modes are tuned one by one, a `ModeTuningTrials`: a dict of each
-            mode's `TuningTrials`, keyed by mode, whose `best_config` is every
-            mode's best config, `{1: {...}, 2: {...}}`.
+            did not tune. A `"coxph"` model trained on several failure modes is
+            tuned once, as on the same data with any failure as the event, and
+            every mode's model uses its best settings: it returns a
+            `TuningTrials` too. A model of another type trained on several
+            failure modes, whose modes are tuned one by one, returns a
+            `ModeTuningTrials`: a dict of each mode's `TuningTrials`, keyed by
+            mode, whose `best_config` is every mode's best config,
+            `{1: {...}, 2: {...}}`.
         """
         return getattr(self, "_tuning_trials", None)
 

@@ -26,8 +26,8 @@ subscription is what grants access to it.
 
 | Product | Region | Algorithm ARN |
 |---|---|---|
-| Free Tier Lifespan Predictor | `eu-west-1` | `arn:aws:sagemaker:eu-west-1:985815980388:algorithm/free-tier-lifespan-predictor-m-ed0b5763c9ee3797904ec2bf30f52d53` |
-| Lifespan Predictor | `eu-west-1` | `arn:aws:sagemaker:eu-west-1:985815980388:algorithm/lifespan-predictor-mp-1-3-0-33027b24c93538a1b3138231915c3e1d` |
+| Free Tier Lifespan Predictor | `eu-west-1` | `arn:aws:sagemaker:eu-west-1:985815980388:algorithm/free-tier-lifespan-predictor-m-a256799e6b32374aa80011d9e4c94ceb` |
+| Lifespan Predictor | `eu-west-1` | `arn:aws:sagemaker:eu-west-1:985815980388:algorithm/lifespan-predictor-mp-1-4-0-ac26057ba7bf326bb0c42219210715ff` |
 
 To find the ARN in the AWS console instead: open **AWS Marketplace → Manage
 subscriptions**, choose the product, then **Continue to configuration**, and
@@ -39,10 +39,10 @@ You pay AWS for the SageMaker instances your jobs run on, with either product.
 
 ```bash
 # Install the wheel directly
-pip install "https://github.com/kooditurva/lifespan-predictor-sdk/releases/download/v1.3.0/lifespan_predictor-1.3.0-py3-none-any.whl"
+pip install "https://github.com/kooditurva/lifespan-predictor-sdk/releases/download/v1.4.0/lifespan_predictor-1.4.0-py3-none-any.whl"
 
 # Or add to an existing uv project
-uv add "lifespan-predictor @ git+https://github.com/kooditurva/lifespan-predictor-sdk@v1.3.0"
+uv add "lifespan-predictor @ git+https://github.com/kooditurva/lifespan-predictor-sdk@v1.4.0"
 ```
 
 See the [Releases page](https://github.com/kooditurva/lifespan-predictor-sdk/releases)
@@ -75,7 +75,7 @@ dataset. The ARN below is the free tier's in `eu-west-1`; use the one for your
 product and region.
 
 ```bash
-export SAGEMAKER_ALGORITHM_ARN='arn:aws:sagemaker:eu-west-1:985815980388:algorithm/free-tier-lifespan-predictor-m-ed0b5763c9ee3797904ec2bf30f52d53'
+export SAGEMAKER_ALGORITHM_ARN='arn:aws:sagemaker:eu-west-1:985815980388:algorithm/free-tier-lifespan-predictor-m-a256799e6b32374aa80011d9e4c94ceb'
 export SAGEMAKER_ROLE_ARN='arn:aws:iam::ACCOUNT:role/service-role/YOUR-SageMaker-ExecutionRole'
 # Optional: the S3 bucket for training data and model artifacts. Without it,
 # SageMaker's default bucket for your account and region is used.
@@ -187,7 +187,7 @@ predicts through a real-time endpoint, and cleans up: three training jobs, two
 batch transforms and an endpoint.
 
 [See it with the output of the run that tested
-v1.3.0](https://github.com/Kooditurva/lifespan-predictor-sdk/blob/v1.3.0/examples/free/sagemaker_coxph_demo.ipynb)
+v1.4.0](https://github.com/Kooditurva/lifespan-predictor-sdk/blob/v1.4.0/examples/free/sagemaker_coxph_demo.ipynb)
 before running it yourself.
 
 [`sagemaker_coxph_fd003_demo.ipynb`](examples/free/sagemaker_coxph_fd003_demo.ipynb)
@@ -214,7 +214,11 @@ trains the DeepSurv model; the free tier trains the Cox model only.
 workflow with the `deepsurv` model on FD001: it tunes the network, creates a
 SageMaker model, runs a batch transform, scores the predictions, predicts through
 a real-time endpoint, and cleans up. [See it with the output of the run that
-tested v1.3.0](https://github.com/Kooditurva/lifespan-predictor-sdk/blob/v1.3.0/examples/paid/sagemaker_deepsurv_demo.ipynb).
+tested v1.4.0](https://github.com/Kooditurva/lifespan-predictor-sdk/blob/v1.4.0/examples/paid/sagemaker_deepsurv_demo.ipynb).
+
+[`sagemaker_degradation_fd003_demo.ipynb`](examples/paid/sagemaker_degradation_fd003_demo.ipynb) finds the
+failure modes of FD003's training engines with `DegradationModel`, then trains one Cox
+model per mode and compares it with one Cox model on the NASA test set.
 
 ## Running the Tests
 

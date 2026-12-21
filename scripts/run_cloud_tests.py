@@ -48,7 +48,7 @@ import tempfile
 from pathlib import Path
 
 # The free tier's public ARN, written in when the SDK is published.
-DEFAULT_ARN = "arn:aws:sagemaker:eu-west-1:985815980388:algorithm/free-tier-lifespan-predictor-m-ed0b5763c9ee3797904ec2bf30f52d53"
+DEFAULT_ARN = "arn:aws:sagemaker:eu-west-1:985815980388:algorithm/free-tier-lifespan-predictor-m-a256799e6b32374aa80011d9e4c94ceb"
 ARN = re.compile(
     r"^arn:aws:sagemaker:([a-z0-9-]+):[0-9]{12}:algorithm/[A-Za-z0-9._-]+$"
 )

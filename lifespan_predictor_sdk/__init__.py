@@ -6,6 +6,7 @@ from .survival_model import (
     IntegerRange,
     SurvivalModel,
 )
+from .degradation_model import DegradationModel
 from .metrics import (
     antolini_c_index,
     c_index_score,
@@ -27,6 +28,7 @@ from .data_loader import (
 
 __all__ = [
     "SurvivalModel",
+    "DegradationModel",
     "ContinuousRange",
     "IntegerRange",
     "CategoricalRange",

@@ -1,8 +1,8 @@
 """
-SageMaker backend for SurvivalModel.
+The SageMaker backends.
 
-Encapsulates all AWS SageMaker-specific logic: training, deployment,
-batch transform inference, and calibration.
+Encapsulates all AWS SageMaker-specific logic: training, deployment and
+batch transform inference.
 """
 
 import json
@@ -279,6 +279,113 @@ def _log_training_job_info(estimator):
                 print(f"    {metric_name}: {metric_value:.4f}")
 
 
+def _run_training_job(config, job_config, frames, name_prefix):
+    """Upload ``frames`` as CSV and run one training job through the algorithm.
+
+    Shared by both SageMaker backends: the bucket, role and algorithm ARN are
+    resolved from ``config`` as `SurvivalModel`'s config names them, each frame
+    that is not ``None`` goes to the training channel as ``<name>.csv``, and
+    ``job_config`` becomes the job's ``config`` hyperparameter with the SDK's
+    version added. Raises if the job does not complete.
+
+    Returns:
+        The estimator, and the boto3 session that ran it.
+    """
+    try:
+        import boto3
+        import sagemaker
+        from sagemaker import AlgorithmEstimator
+    except ImportError:
+        raise ImportError(
+            "SageMaker training requires boto3 and sagemaker packages. "
+            "Install with: uv add boto3 sagemaker"
+        )
+
+    print("🚀 Starting SageMaker training...")
+
+    session = boto3.Session()
+    sagemaker_session = sagemaker.Session(boto_session=session)
+
+    # Get or create bucket (see _resolve_bucket for precedence)
+    bucket = _resolve_bucket(config, sagemaker_session)
+    print(f"📦 S3 bucket: {bucket}")
+
+    role = _validate_sagemaker_role()
+    print(f"🔑 IAM Role: {role}")
+
+    algorithm_arn = config.get("algorithm_arn") or os.environ.get(
+        "SAGEMAKER_ALGORITHM_ARN"
+    )
+    if not algorithm_arn:
+        raise ValueError(
+            "algorithm_arn is required for SageMaker training. "
+            "Provide it in config or set SAGEMAKER_ALGORITHM_ARN environment variable.\n"
+            "\n"
+            "For development, register your Docker image as an algorithm:\n"
+            "  bash scripts/register_algorithm.sh latest\n"
+            "\n"
+            "For marketplace clients, use the Algorithm ARN from your subscription."
+        )
+    print(f"🔖 Algorithm ARN: {algorithm_arn}")
+
+    # Raw data goes out as-is; the container does every transformation.
+    print("📤 Uploading raw CSV data to S3...")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmpdir_path = Path(tmpdir)
+        for name, frame in frames.items():
+            if frame is None:
+                continue
+            frame.to_csv(tmpdir_path / f"{name}.csv", index=False)
+            print(f"  ✓ Saved {name}.csv ({len(frame)} rows)")
+
+        # The container receives these files at /opt/ml/input/data/train/
+        prefix = f"lifespan-predictor/training-{int(time.time())}"
+        train_input = sagemaker_session.upload_data(
+            str(tmpdir_path), bucket=bucket, key_prefix=prefix
+        )
+        print(f"✓ Raw CSV uploaded to: {train_input}")
+
+    print("⚙️  Configuring training job...")
+    job_config = dict(job_config)
+    # Omitted entirely when it cannot be determined: the container skips the
+    # check on an absent key, and sending a placeholder would fail the comparison
+    # instead.
+    from lifespan_predictor_sdk.survival_model import SurvivalModel
+
+    sdk_version = SurvivalModel._get_sdk_version()
+    if sdk_version:
+        job_config["sdk_version"] = sdk_version
+    print(f"📋 Training config keys: {list(job_config.keys())}")
+    print(f"📋 Config size: {len(json.dumps(job_config))} chars")
+
+    instance_type = config.get("instance_type") or "ml.m5.large"
+    # output_path is required: without it the SageMaker SDK falls back
+    # to sagemaker_session.default_bucket(), which the public SDK CI
+    # role cannot access (HeadBucket 403).
+    estimator = AlgorithmEstimator(
+        algorithm_arn=algorithm_arn,
+        role=role,
+        instance_count=1,
+        instance_type=instance_type,
+        sagemaker_session=sagemaker_session,
+        base_job_name=name_prefix,
+        output_path=f"s3://{bucket}/lifespan-predictor/output",
+        hyperparameters={"config": json.dumps(job_config)},
+    )
+
+    print(f"🏃 Starting training on {instance_type}...")
+    print("   (This will take a few minutes)")
+    estimator.fit({"train": train_input}, wait=True, logs=True)
+
+    status = estimator.latest_training_job.describe()["TrainingJobStatus"]
+    if status != "Completed":
+        raise RuntimeError(f"Training job failed with status: {status}")
+
+    print("✓ Training completed!")
+    _log_training_job_info(estimator)
+    return estimator, session
+
+
 class SageMakerBackend:
     """Backend that runs training and inference on AWS SageMaker."""
 
@@ -334,136 +441,24 @@ class SageMakerBackend:
         if model.config.get("verbose"):
             raise ValueError(VERBOSE_NOT_SUPPORTED)
 
-        try:
-            import boto3
-            import sagemaker
-            from sagemaker import AlgorithmEstimator
-        except ImportError:
-            raise ImportError(
-                "SageMaker training requires boto3 and sagemaker packages. "
-                "Install with: uv add boto3 sagemaker"
-            )
-
         from lifespan_predictor_sdk.training_log import TrainingLog
 
-        print("🚀 Starting SageMaker training...")
-
-        # Setup session
-        session = boto3.Session()
-        sagemaker_session = sagemaker.Session(boto_session=session)
-        region = session.region_name
-        account_id = session.client("sts").get_caller_identity()["Account"]
-
-        # Get or create bucket (see _resolve_bucket for precedence)
-        bucket = _resolve_bucket(model.config, sagemaker_session)
-        print(f"📦 S3 bucket: {bucket}")
-
-        # Validate and get role from environment variable
-        role = _validate_sagemaker_role()
-        print(f"🔑 IAM Role: {role}")
-
-        # Get Algorithm ARN (required for AlgorithmEstimator)
-        algorithm_arn = model.config.get("algorithm_arn")
-        if not algorithm_arn:
-            # Check for SAGEMAKER_ALGORITHM_ARN environment variable
-            algorithm_arn = os.environ.get("SAGEMAKER_ALGORITHM_ARN")
-
-        if not algorithm_arn:
-            raise ValueError(
-                "algorithm_arn is required for SageMaker training. "
-                "Provide it in config or set SAGEMAKER_ALGORITHM_ARN environment variable.\n"
-                "\n"
-                "For development, register your Docker image as an algorithm:\n"
-                "  bash scripts/register_algorithm.sh latest\n"
-                "\n"
-                "For marketplace clients, use the Algorithm ARN from your subscription."
-            )
-        print(f"🔖 Algorithm ARN: {algorithm_arn}")
-
-        # Prepare and upload RAW data as CSV
-        print("📤 Uploading raw CSV data to S3...")
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmpdir_path = Path(tmpdir)
-
-            # Save RAW training DataFrame as CSV
-            train_csv_path = tmpdir_path / "train.csv"
-            train_df.to_csv(train_csv_path, index=False)
-            print(f"  ✓ Saved train.csv ({len(train_df)} rows)")
-
-            # Save RAW validation DataFrame if provided
-            if val_df is not None:
-                val_csv_path = tmpdir_path / "val.csv"
-                val_df.to_csv(val_csv_path, index=False)
-                print(f"  ✓ Saved val.csv ({len(val_df)} rows)")
-
-            # Save test files if BOTH provided
-            if test_df is not None and test_labels_df is not None:
-                test_csv_path = tmpdir_path / "test.csv"
-                test_df.to_csv(test_csv_path, index=False)
-                print(f"  ✓ Saved test.csv ({len(test_df)} rows)")
-
-                test_labels_csv_path = tmpdir_path / "test_labels.csv"
-                test_labels_df.to_csv(test_labels_csv_path, index=False)
-                print(f"  ✓ Saved test_labels.csv ({len(test_labels_df)} rows)")
-
-            # Upload to S3 (uploads tmpdir contents to train channel)
-            # Container will receive these files at /opt/ml/input/data/train/
-            prefix = f"lifespan-predictor/training-{int(time.time())}"
-            train_input = sagemaker_session.upload_data(
-                str(tmpdir_path), bucket=bucket, key_prefix=prefix
-            )
-            print(f"✓ Raw CSV uploaded to: {train_input}")
-
-        # Create estimator
-        print("⚙️  Configuring training job...")
+        frames = {"train": train_df, "val": val_df}
+        if test_df is not None and test_labels_df is not None:
+            frames.update(test=test_df, test_labels=test_labels_df)
+        from lifespan_predictor_sdk.hpo_io import serialize_config, without_internal_keys
 
         # The training container only needs model/training config, not AWS
         # infrastructure config.
-        from lifespan_predictor_sdk.hpo_io import serialize_config, without_internal_keys
-
-        training_config = without_internal_keys(model.config)
-        serialized_config = serialize_config(training_config)
-        # Include SDK version so the container can check compatibility. Omitted
-        # entirely when it cannot be determined: the container skips the check on
-        # an absent key, and sending a placeholder would fail the comparison
-        # instead.
-        sdk_version = model._get_sdk_version()
-        if sdk_version:
-            serialized_config["sdk_version"] = sdk_version
-        print(f"📋 Training config keys: {list(serialized_config.keys())}")
-        print(f"📋 Config size: {len(json.dumps(serialized_config))} chars")
-
-        # output_path is required: without it the SageMaker SDK falls back
-        # to sagemaker_session.default_bucket(), which the public SDK CI
-        # role cannot access (HeadBucket 403).
-        output_path = f"s3://{bucket}/lifespan-predictor/output"
-        estimator = AlgorithmEstimator(
-            algorithm_arn=algorithm_arn,
-            role=role,
-            instance_count=1,
-            instance_type=model.config["instance_type"],
-            sagemaker_session=sagemaker_session,
+        serialized_config = serialize_config(without_internal_keys(model.config))
+        estimator, session = _run_training_job(
+            model.config,
+            serialized_config,
+            frames,
             # SageMaker adds the timestamp.
-            base_job_name=_name_prefix(model.config["model_type"]),
-            output_path=output_path,
-            hyperparameters={
-                "config": json.dumps(serialized_config),
-            },
+            _name_prefix(model.config["model_type"]),
         )
-
-        # Start training
-        print(f"🏃 Starting training on {model.config['instance_type']}...")
-        print("   (This will take a few minutes)")
-        estimator.fit({"train": train_input}, wait=True, logs=True)
-
-        # Check status
-        status = estimator.latest_training_job.describe()["TrainingJobStatus"]
-        if status != "Completed":
-            raise RuntimeError(f"Training job failed with status: {status}")
-
-        print("✓ Training completed!")
-
-        _log_training_job_info(estimator)
+        sagemaker_session = estimator.sagemaker_session
 
         # Store estimator for deploy() and predict_mean() methods
         self._estimator = estimator
@@ -587,9 +582,14 @@ class SageMakerBackend:
         )
         if tuning_trials is not None:
             model._tuning_trials = tuning_trials
-            # Per-mode best configs are a report, not a config: a model on several
-            # failure modes keeps the config it was given.
-            if tuning_trials.best_config is not None and model._failure_modes is None:
+            # Per-mode best configs are a report, not a config: a model whose modes
+            # tuned one by one keeps the config it was given. A Cox model on several
+            # failure modes tuned once, so its best config is a config.
+            from lifespan_predictor_sdk.hpo_io import ModeTuningTrials
+
+            if tuning_trials.best_config is not None and not isinstance(
+                tuning_trials, ModeTuningTrials
+            ):
                 # The config is now what the model was trained with.
                 # The job never sees where it runs, so those settings come from
                 # the config it was given.
@@ -1241,3 +1241,39 @@ class SageMakerBackend:
                 "No SageMaker training job found. Call fit() with backend='sagemaker' first."
             )
         _log_training_job_info(self._estimator)
+
+
+class SageMakerDegradationBackend:
+    """Trains a `DegradationModel` as one SageMaker training job.
+
+    The job returns each training unit's failure mode, and that is what this
+    backend serves.
+    """
+
+    def __init__(self):
+        self._labels = None
+
+    def fit(self, model, train_df):
+        import tarfile
+
+        from lifespan_predictor_sdk.hpo_io import without_internal_keys
+
+        job_config = {**without_internal_keys(model.config), "job": "degradation"}
+        estimator, session = _run_training_job(
+            model.config, job_config, {"train": train_df}, "degradation"
+        )
+        bucket, _, key = estimator.model_data.removeprefix("s3://").partition("/")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            archive = os.path.join(tmpdir, "model.tar.gz")
+            session.client("s3").download_file(bucket, key, archive)
+            with tarfile.open(archive, "r:gz") as tar:
+                labels = pd.read_csv(tar.extractfile("training_labels.csv"))
+        self._labels = labels.set_index("unit")["mode"].astype(int)
+
+    @property
+    def training_labels(self):
+        if self._labels is None:
+            raise ValueError(
+                "Call fit() before training_labels: the model has not been fitted."
+            )
+        return self._labels
