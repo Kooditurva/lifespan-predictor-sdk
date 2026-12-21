@@ -1,13 +1,8 @@
 # Changelog
 
-## Algorithm 1.3.0
+## Algorithm 1.4.0
 
-- Two products: the free tier trains the Cox model, now the default `model_type`; the paid product also trains DeepSurv and has no unit cap.
-- Failure modes: put each failure's mode number in `event` (`1`, `2`, and so on; `0` where the unit did not fail) and `fit` trains one model per mode, each tuned on its own. `predict_cumulative_incidence` splits each unit's failure probability between the modes, and the evaluation splits the error by mode.
-- A tuned fit with `calibration` calibrates on its tuning folds and trains on every unit, so it no longer takes `val_df` or `val_split`. A tuned DeepSurv model trains for its tuned number of epochs.
-- Calibration and the calibration bias score failures relative to `max_rul`, so a capped model's predictions are no longer shortened by its calibrator.
-- With `decision_horizon`, the evaluation also reports the RMSE within it, and each candidate `max_rul` is tuned in a study of its own.
-- A config key that only another model type reads is refused, not ignored.
-- Examples ship per product: `examples/free/` holds the Cox demos, whose FD003 demo now labels the training engines' failure modes from the Cox model's explanations and fits one Cox model per mode; `examples/paid/` holds the DeepSurv demo.
-- Fixes: units beyond `max_rul` train and validate as censored at it; early stopping always watches the validation loss; `best_epochs` names the epoch whose weights the model keeps.
-- NASA's PHM bucket no longer serves the datasets: `download_nasa_dataset` fetches C-MAPSS from NASA's open data portal instead, checking the archive's SHA-256, and `version='ncmapss'` says N-CMAPSS is unavailable from NASA rather than failing on an error page.
+- `DegradationModel`, on the paid product: fit it on units that ran to failure, and `training_labels` holds the failure mode each one followed, ready to put in `event` to train one model per mode.
+- A Cox model trained on failure modes tunes once, and every mode's model uses the chosen settings.
+- A tuned DeepSurv model trained on failure modes can now be used for prediction.
+- A new paid example, `examples/paid/sagemaker_degradation_fd003_demo.ipynb`: FD003's failure modes from `DegradationModel`, then one Cox model per mode compared with one Cox model on the NASA test set.
